@@ -35,9 +35,15 @@ _LLM_URL = ("https://huggingface.co/bullerwins/translategemma-4b-it-GGUF/"
             f"resolve/main/{LLM_FILE}")
 
 # Сконвертированные OPUS-MT (scripts/convert_opus_mt.py) публикуются
-# в релизах проекта. {pair} = "en-ru".
+# в релизах проекта. {pair} = "en-ru". Пара может быть ещё не опубликована
+# (релиза models-v1 может не существовать) — тогда вместо загрузки приложение
+# показывает, как подготовить модель скриптом (см. availability()).
 OPUS_URL_TEMPLATE = ("https://github.com/spbmolot/TranslateX/releases/download/"
                      "models-v1/opus-mt-{pair}-ct2-int8.zip")
+
+# Куда отправлять пользователя за инструкцией по самостоятельной подготовке.
+OPUS_HELP_URL = ("https://github.com/spbmolot/TranslateX/blob/main/"
+                 "scripts/convert_opus_mt.py")
 
 ProgressCb = Callable[[int, int], None]  # (скачано байт, всего байт; 0 = неизвестно)
 
@@ -48,6 +54,10 @@ class DownloadCancelled(Exception):
 
 class DownloadError(Exception):
     pass
+
+
+class NotPublishedError(DownloadError):
+    """Файла нет на сервере (HTTP 404): компонент ещё не опубликован."""
 
 
 @dataclass(frozen=True)
@@ -66,6 +76,10 @@ class Component:
     marker: str                    # файл, наличие которого = «установлено»
     extra_markers: List[str] = field(default_factory=list)
     root: Optional[Path] = None
+    # Команда, которой компонент можно подготовить самостоятельно, если он
+    # не опубликован для загрузки (None — готовится только загрузкой).
+    build_command: Optional[str] = None
+    help_url: Optional[str] = None
 
     @property
     def size(self) -> int:
@@ -151,7 +165,73 @@ def opus_model(src: str, tgt: str, root: Optional[Path] = None) -> Component:
         files=[RemoteFile(OPUS_URL_TEMPLATE.format(pair=pair), 80_000_000, None, True)],
         marker="model.bin",
         extra_markers=["source.spm", "target.spm"],
+        build_command=f"python scripts\\convert_opus_mt.py {src} {tgt} --install",
+        help_url=OPUS_HELP_URL,
     )
+
+
+# ── Опубликован ли компонент ─────────────────────────────────────────────
+
+_availability: dict = {}          # url → bool (только определённые ответы)
+_availability_lock = threading.Lock()
+
+
+def cached_availability(component: Component) -> Optional[bool]:
+    """Известный без сети ответ: False — точно не опубликован, True — все
+    файлы на месте, None — ещё не проверяли (или проверка не удалась)."""
+    with _availability_lock:
+        states = [_availability.get(f.url) for f in component.files]
+    if any(s is False for s in states):
+        return False
+    if all(s is True for s in states):
+        return True
+    return None
+
+
+def availability(component: Component, timeout: float = 8.0) -> Optional[bool]:
+    """Проверяет HEAD-запросом, лежат ли файлы компонента на сервере.
+    404 → False; сетевой сбой или иной ответ → None (не знаем, не кэшируем)."""
+    import requests
+
+    for remote in component.files:
+        with _availability_lock:
+            if remote.url in _availability:
+                continue
+        try:
+            r = requests.head(remote.url, allow_redirects=True, timeout=timeout)
+        except requests.RequestException as e:
+            logger.info(f"Не удалось проверить наличие {remote.url}: {e}")
+            continue
+        if r.status_code == 404:
+            state = False
+        elif r.status_code < 400:
+            state = True
+        else:
+            continue
+        with _availability_lock:
+            _availability[remote.url] = state
+    return cached_availability(component)
+
+
+def not_published_message(components: List[Component]) -> str:
+    """Честное объяснение для пользователя: модель не скачать, вот как её
+    подготовить самому."""
+    names = ", ".join(c.title for c in components)
+    lines = [
+        f"Не опубликовано для загрузки: {names}.",
+        "",
+        "Готового файла на сервере пока нет, поэтому скачать его из "
+        "приложения нельзя. Модель можно подготовить самостоятельно из "
+        "исходников TranslateX (нужны Python и пакет transformers):",
+        "",
+    ]
+    lines += [f"    {c.build_command}" for c in components if c.build_command]
+    lines += [
+        "",
+        "Скрипт сам положит модель в папку моделей — после этого вернитесь "
+        "в настройки. Либо выберите другой переводчик.",
+    ]
+    return "\n".join(lines)
 
 
 def format_size(n: int) -> str:
@@ -196,7 +276,9 @@ def download_file(
             if r.status_code == 416:      # .part уже полный
                 pass
             elif r.status_code == 404:
-                raise DownloadError("файл не найден на сервере (ещё не опубликован?)")
+                with _availability_lock:
+                    _availability[remote.url] = False
+                raise NotPublishedError("файл не найден на сервере (ещё не опубликован)")
             else:
                 r.raise_for_status()
                 if have and r.status_code != 206:

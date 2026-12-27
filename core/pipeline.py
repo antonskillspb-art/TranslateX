@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import QApplication
 
 from core import local_llm, local_mt, models
 from core.cache import TranslationCache, normalize_text
+from core import secret_store
 from core.capture import capture_to_numpy
 from core.inpaint import apply_bg_colors
 from core.ocr import DEFAULT_BACKEND, OcrWorker, OcrJobThread, TextBlock
@@ -740,7 +741,7 @@ class AppController(QObject):
             target_lang=self._config.get("languages", "target_lang", fallback="ru"),
             source_lang=self._config.get("languages", "source_lang", fallback="auto"),
             provider=self._config.get("translation", "provider", fallback="google"),
-            deepl_api_key=self._config.get("translation", "deepl_api_key", fallback=""),
+            deepl_api_key=secret_store.read_deepl_key(self._config),
             cache=self._cache,
             parent=self,
             cache_only=cache_only,
