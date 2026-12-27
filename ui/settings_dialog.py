@@ -17,11 +17,12 @@ from PyQt5.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from core import hardware, local_mt, models, secret_store
+ main
 from core.__version__ import __version__
 from core.shortcuts import HOTKEY_DEFAULTS, parse_hotkey
 from core.ocr import DEFAULT_BACKEND, easyocr_available, resolve_backend
 from core.paths import config_path, user_data_dir
+from ui.hotkey_edit import HotkeyEdit
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,17 @@ LANGUAGES = [
     ("tr", "Турецкий"),
     ("uk", "Украинский"),
 ]
+
+
+def save_config(config: configparser.ConfigParser) -> None:
+    """Атомарно пишет config.ini; бросает OSError, если записать не удалось."""
+    user_data_dir()  # гарантируем существование %APPDATA%\TranslateX
+    contents = io.StringIO()
+    config.write(contents)
+    data = contents.getvalue().encode("utf-8")
+    f = QSaveFile(str(config_path()))
+    if not f.open(QIODevice.WriteOnly) or f.write(data) != len(data) or not f.commit():
+        raise OSError(f.errorString())
 
 
 class SettingsDialog(QDialog):
@@ -93,24 +105,19 @@ class SettingsDialog(QDialog):
         w = QWidget()
         form = QFormLayout(w)
 
-        self._hk_select = QLineEdit()
-        self._hk_select.setPlaceholderText("Отключено")
+        self._hk_select = HotkeyEdit()
         form.addRow("Горячая клавиша — выбор области:", self._hk_select)
 
-        self._hk_toggle = QLineEdit()
-        self._hk_toggle.setPlaceholderText("Отключено")
+        self._hk_toggle = HotkeyEdit()
         form.addRow("Горячая клавиша — вкл/выкл перевод:", self._hk_toggle)
 
-        self._hk_pause = QLineEdit()
-        self._hk_pause.setPlaceholderText("Отключено")
+        self._hk_pause = HotkeyEdit()
         form.addRow("Горячая клавиша — пауза:", self._hk_pause)
 
-        self._hk_copy = QLineEdit()
-        self._hk_copy.setPlaceholderText("Отключено")
+        self._hk_copy = HotkeyEdit()
         form.addRow("Горячая клавиша — скопировать перевод:", self._hk_copy)
 
-        self._hk_fullscreen = QLineEdit()
-        self._hk_fullscreen.setPlaceholderText("Отключено")
+        self._hk_fullscreen = HotkeyEdit()
         form.addRow("Горячая клавиша — перевести весь экран:", self._hk_fullscreen)
 
         self._interval = QSpinBox()
@@ -124,6 +131,10 @@ class SettingsDialog(QDialog):
         )
         note.setWordWrap(True)
         form.addRow(note)
+
+        self._autostart = QCheckBox("Запускать TranslateX при входе в Windows")
+        self._autostart.setEnabled(autostart.is_supported())
+        form.addRow(self._autostart)
         return w
 
     def _build_tab_languages(self) -> QWidget:
@@ -425,6 +436,8 @@ class SettingsDialog(QDialog):
         self._hk_fullscreen.setText(
             c.get("general", "hotkey_fullscreen", fallback=HOTKEY_DEFAULTS["hotkey_fullscreen"]))
         self._interval.setValue(c.getint("general", "capture_interval_ms", fallback=1500))
+        self._autostart_was = autostart.is_enabled()
+        self._autostart.setChecked(self._autostart_was)
 
         src = c.get("languages", "source_lang", fallback="auto")
         tgt = c.get("languages", "target_lang", fallback="ru")
@@ -547,18 +560,22 @@ class SettingsDialog(QDialog):
         c["ui"]["theme"] = self._theme.currentData() or "auto"
 
         try:
-            user_data_dir()  # гарантируем существование %APPDATA%\TranslateX
-            cfg_path = config_path()
-            contents = io.StringIO()
-            c.write(contents)
-            data = contents.getvalue().encode("utf-8")
-            f = QSaveFile(str(cfg_path))
-            if not f.open(QIODevice.WriteOnly) or f.write(data) != len(data) or not f.commit():
-                raise OSError(f.errorString())
+            save_config(c)
         except (OSError, ValueError, configparser.Error) as e:
             logger.warning(f"Не удалось сохранить config.ini: {e}")
             QMessageBox.warning(self, "Настройки не сохранены", str(e))
             return
+
+        # Реестр трогаем только при изменении галочки: запись, сделанная
+        # установщиком, остаётся как есть.
+        if self._autostart.isChecked() != self._autostart_was:
+            try:
+                autostart.set_enabled(self._autostart.isChecked())
+            except OSError as e:
+                logger.warning(f"Не удалось изменить автозапуск: {e}")
+                QMessageBox.warning(
+                    self, "Автозапуск",
+                    f"Остальные настройки сохранены, но автозапуск изменить не удалось:\n{e}")
 
         self.settings_saved.emit(c)
         self.accept()

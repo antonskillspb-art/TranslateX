@@ -74,3 +74,44 @@ def test_invalid_and_duplicate_shortcuts_and_missing_deepl_key_stay_editable(dia
     d._save()
     assert len(warnings) == 3 and d.result() == 0
     assert not (tmp_path / "config.ini").exists()
+
+
+def test_autostart_checkbox_changes_registry_only_when_toggled(dialog, monkeypatch):
+    _, d = dialog
+    calls = []
+    monkeypatch.setattr(settings.autostart, "set_enabled", calls.append)
+    d._save()
+    assert calls == []
+
+
+def test_autostart_checkbox_is_applied_after_a_successful_save(tmp_path, monkeypatch):
+    QApplication.instance() or QApplication([])
+    config = configparser.ConfigParser()
+    config.read_dict({s: {} for s in ("general", "languages", "translation", "ocr", "overlay", "local", "ui")})
+    calls = []
+    monkeypatch.setattr(settings.hardware, "detect_gpu", lambda: None)
+    monkeypatch.setattr(settings, "user_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(settings, "config_path", lambda: tmp_path / "config.ini")
+    monkeypatch.setattr(settings.autostart, "is_supported", lambda: True)
+    monkeypatch.setattr(settings.autostart, "is_enabled", lambda: True)
+    monkeypatch.setattr(settings.autostart, "set_enabled", calls.append)
+    d = settings.SettingsDialog(config)
+    assert d._autostart.isEnabled() and d._autostart.isChecked()
+    d._autostart.setChecked(False)
+    d._save()
+    assert calls == [False] and (tmp_path / "config.ini").exists()
+    d.close()
+
+
+def test_hotkey_fields_show_defaults_and_save_the_recorded_shortcut(dialog, tmp_path):
+    _, d = dialog
+    assert d._hk_toggle.text() == settings.HOTKEY_DEFAULTS["hotkey_toggle"]
+    assert d._hk_copy.text() == settings.HOTKEY_DEFAULTS["hotkey_copy"]
+    assert d._hk_toggle.isReadOnly()
+    d._hk_toggle.setText("ctrl+alt+f5")
+    d._hk_copy.clear()
+    saved = []
+    d.settings_saved.connect(saved.append)
+    d._save()
+    assert saved[0]["general"]["hotkey_toggle"] == "ctrl+alt+f5"
+    assert saved[0]["general"]["hotkey_copy"] == ""
