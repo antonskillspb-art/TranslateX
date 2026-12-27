@@ -10,7 +10,9 @@ description: Активируй как OCR/Translate Engineer при задач�
 
 ## Контекст проекта
 
-- OCR: **EasyOCR** (`core/ocr.py`, `OcrWorker`, `OcrJobThread`).
+- OCR: **ONNX Runtime** по умолчанию (`core/ocr_backends/onnx_backend.py`,
+  модели EasyOCR, экспортированные `scripts/export_onnx.py`); EasyOCR/torch —
+  необязательный движок вне дистрибутива (`core/ocr.py`, `OcrWorker`, `OcrJobThread`).
 - Захват: **mss** (`core/capture.py`, `capture_to_numpy`).
 - Перевод: **deep-translator (Google) / deepl-python** (`core/translator.py`).
 - Кэш: LRU + TTL (`core/cache.py`, `TranslationCache`).

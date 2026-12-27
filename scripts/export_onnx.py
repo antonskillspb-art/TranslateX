@@ -1,14 +1,17 @@
 """
 PERF-006: экспорт моделей EasyOCR в ONNX для torch-free инференса.
 
-Экспортирует (dev-only, требует torch+easyocr):
-  assets/models/onnx/craft.onnx            — детектор CRAFT (fp32; conv-сеть,
-                                             dynamic-квантизация ей ничего не даёт)
-  assets/models/onnx/recognizer.onnx       — распознаватель cyrillic_g2 (fp32)
-  assets/models/onnx/recognizer.int8.onnx  — он же, dynamic INT8 (LSTM/MatMul)
-  assets/models/onnx/meta.json             — алфавит, высота входа, языки
+Экспортирует (dev-only, требует torch+easyocr — см. requirements-export.txt):
+  assets/models/onnx/craft.onnx              — детектор CRAFT (fp32; conv-сеть,
+                                               dynamic-квантизация ей ничего не даёт)
+  assets/models/onnx/rec_<script>.int8.onnx  — распознаватель на каждую
+                                               письменность (dynamic INT8)
+  assets/models/onnx/meta.json               — алфавиты, высота входа, языки
 
-Запуск: python scripts/export_onnx.py [--langs ru,en]
+Письменности (--scripts): latin, cyrillic, chinese_sim, japanese, korean,
+arabic — покрывают все языки из настроек приложения.
+
+Запуск: python scripts/export_onnx.py [--scripts latin,cyrillic]
 Артефакты НЕ коммитятся (см. .gitignore) — генерируются на машине сборки.
 """
 import argparse
@@ -27,28 +30,54 @@ except Exception:
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "assets" / "models" / "onnx"
 
+# письменность → языки, которыми инициализируется easyocr.Reader
+# (Reader сам выбирает по ним модель распознавателя)
+SCRIPT_SEED_LANGS = {
+    "latin": ["en", "de"],
+    "cyrillic": ["ru", "en"],
+    "chinese_sim": ["ch_sim", "en"],
+    "japanese": ["ja", "en"],
+    "korean": ["ko", "en"],
+    "arabic": ["ar", "en"],
+}
+_DEFAULT_SYMBOLS = '0123456789!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~ '
+_PARITY_MIN = 0.999
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--langs", default="ru,en")
-    args = ap.parse_args()
-    langs = [l.strip() for l in args.langs.split(",") if l.strip()]
 
-    import torch
+def _script_langs(script: str):
+    """Все языки easyocr, которые обслуживает модель этой письменности."""
+    from easyocr import config as c
+    return {
+        "latin": list(c.latin_lang_list),
+        "cyrillic": list(c.cyrillic_lang_list) + ["en"],
+        "chinese_sim": ["ch_sim", "en"],
+        "japanese": ["ja", "en"],
+        "korean": ["ko", "en"],
+        "arabic": list(c.arabic_lang_list) + ["en"],
+    }[script]
+
+
+def _lang_chars(lang: str) -> str:
     import easyocr
+    char_file = Path(easyocr.__file__).parent / "character" / f"{lang}_char.txt"
+    return "".join(char_file.read_text(encoding="utf-8-sig").splitlines())
 
-    print(f"Загрузка EasyOCR Reader {langs} (quantize=False для экспорта)…")
-    reader = easyocr.Reader(langs, gpu=False, verbose=False, quantize=False)
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+def _model_symbols(model_file: str) -> str:
+    from easyocr import config as c
+    for gen in ("gen2", "gen1"):
+        for model in c.recognition_models[gen].values():
+            if model["filename"] == model_file:
+                return model.get("symbols") or _DEFAULT_SYMBOLS
+    return _DEFAULT_SYMBOLS
 
-    # ── Детектор CRAFT ──────────────────────────────────────────────
+
+def _export_detector(torch, reader, craft_path: Path) -> None:
     det = reader.detector
     if isinstance(det, torch.nn.DataParallel):
         det = det.module
     det.eval()
     dummy = torch.zeros(1, 3, 480, 640, dtype=torch.float32)
-    craft_path = OUT_DIR / "craft.onnx"
     # dynamo=False: legacy TorchScript-экспортёр. Новый dynamo-путь падает
     # на BiLSTM распознавателя (PendingUnbackedSymbolNotFound), legacy
     # стабильно экспортирует обе модели.
@@ -64,13 +93,19 @@ def main() -> int:
     )
     print(f"  craft.onnx: {craft_path.stat().st_size / 1e6:.1f} МБ")
 
-    # ── Распознаватель (VGG+BiLSTM+CTC) ─────────────────────────────
+
+def _export_recognizer(torch, script: str, reader) -> dict:
+    import numpy as np
+    import onnxruntime as ort
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
     rec = reader.recognizer
     if isinstance(rec, torch.nn.DataParallel):
         rec = rec.module
     rec.eval()
-
-    model_height = int(getattr(reader, "model_height", 64))
+    # высота входа у всех моделей easyocr — глобальная константа imgH
+    import easyocr.easyocr as easyocr_module
+    model_height = int(getattr(easyocr_module, "imgH", 64))
 
     # AdaptiveAvgPool2d((None, 1)) не экспортируется в ONNX с динамическими
     # осями. При фиксированной высоте входа (imgH) высота фичемапы constant,
@@ -94,9 +129,9 @@ def main() -> int:
 
     wrap = RecWrap(rec).eval()
     dummy_rec = torch.zeros(1, 1, model_height, 320, dtype=torch.float32)
-    rec_path = OUT_DIR / "recognizer.onnx"
+    fp32_path = OUT_DIR / f"rec_{script}.onnx"
     torch.onnx.export(
-        wrap, dummy_rec, str(rec_path),
+        wrap, dummy_rec, str(fp32_path),
         input_names=["image"], output_names=["logits"],
         dynamic_axes={
             "image": {0: "batch", 3: "width"},
@@ -105,52 +140,98 @@ def main() -> int:
         opset_version=17,
         dynamo=False,
     )
-    print(f"  recognizer.onnx: {rec_path.stat().st_size / 1e6:.1f} МБ")
+    int8_path = OUT_DIR / f"rec_{script}.int8.onnx"
+    quantize_dynamic(str(fp32_path), str(int8_path), weight_type=QuantType.QUInt8)
 
-    # ── INT8 dynamic-квантизация распознавателя ─────────────────────
-    from onnxruntime.quantization import QuantType, quantize_dynamic
-    rec_int8_path = OUT_DIR / "recognizer.int8.onnx"
-    quantize_dynamic(str(rec_path), str(rec_int8_path),
-                     weight_type=QuantType.QUInt8)
-    print(f"  recognizer.int8.onnx: {rec_int8_path.stat().st_size / 1e6:.1f} МБ")
+    # ── Паритет: torch (с подменённым пулингом) vs ONNX fp32 ────────
+    so = ort.SessionOptions()
+    rng = np.random.default_rng(7)
+    sample = rng.standard_normal((1, 1, model_height, 200)).astype(np.float32)
+    with torch.no_grad():
+        ref = wrap(torch.from_numpy(sample)).numpy()
+    rf = ort.InferenceSession(str(fp32_path), so, providers=["CPUExecutionProvider"])
+    got = rf.run(None, {"image": sample})[0]
+    argmax_match = float((ref.argmax(-1) == got.argmax(-1)).mean())
+    assert argmax_match > _PARITY_MIN, f"{script}: ONNX-выход расходится с torch"
+    # ── Смоук INT8 ──────────────────────────────────────────────────
+    r8 = ort.InferenceSession(str(int8_path), so, providers=["CPUExecutionProvider"])
+    lg = r8.run(None, {"image": np.zeros((1, 1, model_height, 128), np.float32)})[0]
+    del rf
+    # fp32-копия нужна только для квантизации и паритета
+    fp32_path.unlink()
+    for extra in OUT_DIR.glob(f"rec_{script}.onnx.data"):
+        extra.unlink()
 
-    # ── Метаданные для рантайма ─────────────────────────────────────
     characters = list(reader.converter.character)
-    meta = {
-        "langs": langs,
+    print(f"  {int8_path.name}: {int8_path.stat().st_size / 1e6:.1f} МБ, "
+          f"{len(characters)} символов, logits{lg.shape}, "
+          f"parity fp32 argmax={argmax_match:.1%}")
+    model_file = None
+    from easyocr import config as c
+    for gen in ("gen2", "gen1"):
+        for model in c.recognition_models[gen].values():
+            if model["characters"] == reader.character:
+                model_file = model["filename"]
+    return {
+        "file": int8_path.name,
         "model_height": model_height,
         "blank_index": 0,
         "characters": characters,
+        "symbols": _model_symbols(model_file) if model_file else _DEFAULT_SYMBOLS,
+        "langs": _script_langs(script),
+        "rtl": script == "arabic",
+        "source_model": model_file,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scripts", default=",".join(SCRIPT_SEED_LANGS),
+                    help="письменности через запятую: " + ", ".join(SCRIPT_SEED_LANGS))
+    args = ap.parse_args()
+    scripts = [s.strip() for s in args.scripts.split(",") if s.strip()]
+    unknown = set(scripts) - set(SCRIPT_SEED_LANGS)
+    if unknown:
+        ap.error(f"неизвестные письменности: {sorted(unknown)}")
+
+    import torch
+    import easyocr
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    recognizers = {}
+    lang_chars = {}
+    detector_done = False
+    for script in scripts:
+        langs = SCRIPT_SEED_LANGS[script]
+        print(f"[{script}] загрузка EasyOCR Reader {langs} (quantize=False для экспорта)…")
+        reader = easyocr.Reader(langs, gpu=False, verbose=False, quantize=False)
+        if not detector_done:
+            _export_detector(torch, reader, OUT_DIR / "craft.onnx")
+            detector_done = True
+        recognizers[script] = _export_recognizer(torch, script, reader)
+        for lang in recognizers[script]["langs"]:
+            if lang not in lang_chars:
+                lang_chars[lang] = _lang_chars(lang)
+
+    meta = {
+        "version": 2,
+        "detector": "craft.onnx",
+        "recognizers": recognizers,
+        "lang_chars": lang_chars,
         "easyocr_version": getattr(easyocr, "__version__", "?"),
         "opset": 17,
     }
     (OUT_DIR / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"  meta.json: {len(characters)} символов, imgH={model_height}")
 
-    # ── Смоук: onnxruntime может открыть и прогнать обе модели ──────
+    # ── Смоук детектора ─────────────────────────────────────────────
     import numpy as np
     import onnxruntime as ort
-    so = ort.SessionOptions()
-    d = ort.InferenceSession(str(craft_path), so, providers=["CPUExecutionProvider"])
+    d = ort.InferenceSession(str(OUT_DIR / "craft.onnx"), ort.SessionOptions(),
+                             providers=["CPUExecutionProvider"])
     y = d.run(None, {"image": np.zeros((1, 3, 224, 320), np.float32)})[0]
     print(f"  smoke craft: y{y.shape}")
-    r = ort.InferenceSession(str(rec_int8_path), so, providers=["CPUExecutionProvider"])
-    lg = r.run(None, {"image": np.zeros((1, 1, model_height, 128), np.float32)})[0]
-    print(f"  smoke recognizer(int8): logits{lg.shape}")
-
-    # ── Паритет: torch (с подменённым пулингом) vs ONNX fp32 ────────
-    rng = np.random.default_rng(7)
-    sample = rng.standard_normal((1, 1, model_height, 200)).astype(np.float32)
-    with torch.no_grad():
-        ref = wrap(torch.from_numpy(sample)).numpy()
-    rf = ort.InferenceSession(str(rec_path), so, providers=["CPUExecutionProvider"])
-    got = rf.run(None, {"image": sample})[0]
-    max_diff = float(np.abs(ref - got).max())
-    argmax_match = float((ref.argmax(-1) == got.argmax(-1)).mean())
-    print(f"  parity fp32: max|Δ|={max_diff:.2e}, argmax match={argmax_match:.1%}")
-    assert argmax_match > 0.999, "ONNX-выход расходится с torch"
-    print("EXPORT OK")
+    print(f"EXPORT OK: {', '.join(recognizers)}")
     return 0
 
 
