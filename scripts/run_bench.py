@@ -30,7 +30,7 @@ BASELINE_PATH = Path(__file__).resolve().parent.parent / "tests" / "benchmark" /
 
 def run_all(include_ocr: bool, include_network: bool,
             include_onnx: bool = False) -> dict:
-    # bench_core сам импортирует torch до PyQt5 (конфликт c10.dll/CRT)
+    # bench_core сам импортирует torch (если установлен) до PyQt5
     from tests.benchmark import bench_core
     results = {}
     for name, fn in bench_core.FAST_BENCHES.items():

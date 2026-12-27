@@ -15,13 +15,13 @@ pip install -r requirements.txt
 if %errorlevel% neq 0 (
     echo.
     echo ERROR: Failed to install some packages.
-    echo If EasyOCR fails, try: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
     pause
     exit /b 1
 )
 
 echo.
 echo === Installation complete! ===
+echo OCR models: pip install -r requirements-export.txt ^&^& python scripts\export_onnx.py
 echo Run:  python main.py
 echo.
 pause

@@ -23,6 +23,8 @@ def dialog(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "user_data_dir", lambda: tmp_path)
     monkeypatch.setattr(settings, "config_path", lambda: tmp_path / "config.ini")
     monkeypatch.setattr(models, "_models_dir_override", Path(config["local"]["models_dir"]))
+    # Настройки не должны ходить в сеть из тестов (проверка «опубликована ли модель»).
+    monkeypatch.setattr(models, "availability", lambda *_a, **_k: None)
     d = settings.SettingsDialog(config)
     yield config, d
     d.close()

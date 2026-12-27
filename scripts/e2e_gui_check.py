@@ -28,7 +28,7 @@ except Exception:
 
 OUTDIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 MODE = sys.argv[2] if len(sys.argv) > 2 else "visual"   # visual | combat
-BACKEND = sys.argv[3] if len(sys.argv) > 3 else "easyocr"  # easyocr | onnx
+BACKEND = sys.argv[3] if len(sys.argv) > 3 else "onnx"  # onnx | easyocr
 CONTENT = (100, 150, 620, 260)   # окно с текстом (x, y, w, h)
 SHOT = (60, 100, 700, 380)       # область скриншота
 TIMEOUT_S = 300
@@ -76,7 +76,7 @@ def screenshot(name: str) -> Path:
 
 
 def main() -> int:
-    import main as app_main  # torch до PyQt5, логирование, DPI
+    import main as app_main  # логирование, DPI
 
     from PyQt5.QtCore import QRect, Qt, QTimer
     from PyQt5.QtGui import QFont

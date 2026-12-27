@@ -1,10 +1,12 @@
 PyQt5>=5.15.0
 mss>=9.0.0
-# easyocr тянет torch. На Windows PyPI-колёса torch — CPU-only (то, что нужно).
-# На Linux/CI НЕ ставьте CUDA-torch: используйте
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-# иначе dist распухнет с ~1 ГБ до ~3 ГБ (PERF-008).
-easyocr>=1.7.0
+# OCR: torch-free движок на onnxruntime (PERF-006). torch и easyocr в
+# приложение НЕ входят; они нужны только для экспорта моделей —
+# см. requirements-export.txt и scripts/export_onnx.py.
+onnxruntime>=1.17.0
+opencv-python-headless>=4.8.0
+scipy>=1.10.0
+python-bidi>=0.4.2
 deep-translator>=1.11.0
 deepl>=1.17.0
 pystray>=0.19.0

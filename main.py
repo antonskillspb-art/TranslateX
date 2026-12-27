@@ -35,93 +35,45 @@ try:
 except Exception:
     pass
 
-# ── Подготовка окружения ДО import torch ──────────────────────────────────
-# 1. KMP_DUPLICATE_LIB_OK=TRUE: разрешает одновременную загрузку libiomp5md.dll
-#    из разных мест (torch/lib + системный/PyQt5). Без этой переменной
-#    DllMain валится с WinError 1114 в frozen-сборках (PyInstaller).
+# ── Подготовка окружения ДО импорта нативных библиотек ────────────────────
+# KMP_DUPLICATE_LIB_OK=TRUE: разрешает одновременную загрузку нескольких
+# копий OpenMP-рантайма (ctranslate2 приносит свой libiomp5md.dll).
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
-# 2. В PyInstaller frozen-сборке: явно прописываем torch/lib в DLL search path
-#    И принудительно загружаем зависимости c10.dll вручную через ctypes
-#    в правильном порядке. Это известный workaround для конфликта DLL
-#    с PyQt5/MSVC runtime (https://github.com/pyinstaller/pyinstaller/issues/7689).
-def _prepare_torch_dll_paths() -> None:
+
+def _preload_bundled_crt() -> None:
     """
-    Критичный фикс WinError 1114 для PyInstaller-бандла:
-    - Форсируем порядок загрузки CRT/OMP/torch DLL через ctypes.WinDLL по полным путям
-    - Сначала CRT из корня _internal/ (там новые версии, совместимые с torch),
-      потом OpenMP и c10/torch_cpu из torch/lib.
-    - Перехватываем LoadLibrary до того, как PyQt5 принесёт свои старые CRT.
+    В PyInstaller-сборке загружаем MSVC CRT из корня _internal/ ДО PyQt5.
+    onnxruntime/ctranslate2 собраны новым MSVC; если первой загрузится
+    более старая копия CRT, их DllMain падает с WinError 1114.
+    torch в сборку больше не входит — его preload здесь не нужен.
     """
-    if not getattr(sys, "frozen", False):
+    if not getattr(sys, "frozen", False) or os.name != "nt":
         return
 
     import ctypes
-    import traceback
 
     base = Path(sys.executable).parent
     internal = base / "_internal" if (base / "_internal").is_dir() else base
-    torch_lib = internal / "torch" / "lib"
-    if not torch_lib.is_dir():
-        print(f"[TranslateX] torch/lib not found near {internal}", file=sys.stderr)
-        return
+    try:
+        os.add_dll_directory(str(internal))
+    except (AttributeError, OSError) as e:
+        print(f"[TranslateX] add_dll_directory({internal}) failed: {e}", file=sys.stderr)
 
-    # Добавляем ВСЕ критичные каталоги в DLL search path
-    for p in (internal, torch_lib):
-        try:
-            os.add_dll_directory(str(p))
-        except (AttributeError, OSError) as e:
-            print(f"[TranslateX] add_dll_directory({p}) failed: {e}", file=sys.stderr)
-    os.environ["PATH"] = (
-        str(internal) + os.pathsep + str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
-    )
-
-    def _preload(path: Path, critical: bool = False) -> bool:
-        if not path.exists():
-            return False
-        try:
-            ctypes.WinDLL(str(path))
-            return True
-        except OSError as e:
-            tag = "CRITICAL" if critical else "warn"
-            print(f"[TranslateX] preload {path.name} [{tag}] failed: {e}", file=sys.stderr)
-            if critical:
-                traceback.print_exc(file=sys.stderr)
-            return False
-
-    # 1) CRT — из корня _internal (там новые версии от torch/MSVC 14.3x)
     for name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
                  "msvcp140_1.dll", "msvcp140_2.dll", "concrt140.dll"):
-        _preload(internal / name, critical=True)
+        path = internal / name
+        if not path.exists():
+            continue
+        try:
+            ctypes.WinDLL(str(path))
+        except OSError as e:
+            print(f"[TranslateX] preload {name} failed: {e}", file=sys.stderr)
 
-    # 2) OMP / прочие helper'ы из torch/lib
-    for name in ("libiomp5md.dll", "libiompstubs5md.dll", "uv.dll"):
-        _preload(torch_lib / name)
 
-    # 3) torch_global_deps (bootstrap) — перед c10
-    _preload(torch_lib / "torch_global_deps.dll")
-
-    # 4) САМ c10.dll — явно по абсолютному пути.
-    #    Если он загрузится здесь — Windows запомнит его хэндл и уже не будет
-    #    пытаться резолвить CRT через PyQt5-версии при последующем `import torch`.
-    _preload(torch_lib / "c10.dll", critical=True)
-
-    # 5) torch_cpu.dll — тяжёлый, но также зависит от CRT
-    _preload(torch_lib / "torch_cpu.dll", critical=True)
-
-_prepare_torch_dll_paths()
-
-# ВАЖНО: torch/easyocr должны быть импортированы ДО PyQt5,
-# иначе на Windows ломается загрузка c10.dll (конфликт MSVC/MKL/OMP DLL,
-# идущих в комплекте с PyQt5 и torch).
-try:
-    import torch  # noqa: F401
-except Exception as _e:  # pragma: no cover
-    import traceback
-    print(f"[TranslateX] torch preload FAILED: {_e}", file=sys.stderr)
-    traceback.print_exc(file=sys.stderr)
+_preload_bundled_crt()
 
 from PyQt5.QtCore import QObject, QRect, Qt, pyqtSlot, QTimer
 from PyQt5.QtWidgets import QApplication
@@ -137,7 +89,7 @@ from ui.history_panel import HistoryPanel
 from ui.settings_dialog import SettingsDialog
 from ui.theme import apply_theme
 from ui.tray import SystemTray
-from core.paths import config_path, history_path, log_path, user_data_dir, ensure_user_config
+ main
 from utils.dpi_geometry import logical_to_native
 
 # Уровень логирования — переключается переменной окружения TRANSLATEX_LOG=DEBUG
@@ -183,8 +135,7 @@ def load_config() -> configparser.ConfigParser:
     config = configparser.ConfigParser()
     if CONFIG_PATH.exists():
         config.read(str(CONFIG_PATH), encoding="utf-8")
-    # Обучение показываем только на чистой установке, не после обновления.
-    first_run = not config.has_section("general")
+ main
     migrate_hotkeys(config)
     defaults = {
         "general": {
@@ -221,9 +172,9 @@ def load_config() -> configparser.ConfigParser:
             "min_confidence": "0.4",
         },
         "ocr": {
-            # easyocr (torch) | onnx (onnxruntime, PERF-006; нужны модели
-            # из scripts/export_onnx.py, иначе авто-фоллбэк на easyocr)
-            "backend": "easyocr",
+            # onnx (onnxruntime, без torch — по умолчанию) | easyocr (только
+            # если пакет easyocr установлен; в дистрибутив не входит)
+            "backend": "onnx",
             "gpu": "false",
             # Склейка OCR-строк в абзацы перед переводом (качество перевода)
             "group_paragraphs": "true",
@@ -233,10 +184,7 @@ def load_config() -> configparser.ConfigParser:
             # по кэшированным боксам, полный detect каждый 3-й прогон)
             "detector_skip": "true",
         },
-        "ui": {
-            "theme": "auto",  # auto | light | dark (U3)
-            "onboarding_done": "false" if first_run else "true",
-        },
+ main
     }
     for section, values in defaults.items():
         if not config.has_section(section):
@@ -368,6 +316,11 @@ class App(QObject):
             self._tray.notify(AUTO_LANGUAGE_HINT)
             if self._frame.isVisible():
                 self._frame.show_toast("Текст не распознан — выберите исходный язык")
+
+        self._update_checker = UpdateChecker(self)
+        self._update_checker.update_available.connect(self._tray.set_update_available)
+        if updates.is_enabled(config):
+            self._update_checker.start()
 
     # ── Overlay: режим окна и пересоздание ────────────────────────────
 

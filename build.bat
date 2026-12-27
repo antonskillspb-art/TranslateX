@@ -47,6 +47,24 @@ if %errorlevel% neq 0 (
     goto :fail
 )
 
+:: ── Step 2.7: OCR models (ONNX) ────────────────────────────
+:: Модели не хранятся в git: экспортируются один раз из EasyOCR.
+:: torch/easyocr нужны только этому шагу и в сборку не попадают.
+if not exist "assets\models\onnx\meta.json" (
+    echo.
+    echo [STEP 2.7/4] Exporting OCR models to ONNX ^(one-time, needs torch^)...
+    pip install -q -r requirements-export.txt
+    if errorlevel 1 (
+        echo [ERROR] pip install requirements-export.txt failed.
+        goto :fail
+    )
+    python scripts\export_onnx.py
+    if errorlevel 1 (
+        echo [ERROR] ONNX model export failed.
+        goto :fail
+    )
+)
+
 :: ── Step 3: PyInstaller ──────────────────────────────
 echo.
 echo [STEP 3/4] Building executable with PyInstaller...
