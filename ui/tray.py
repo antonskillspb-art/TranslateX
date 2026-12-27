@@ -5,8 +5,8 @@
 import logging
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, pyqtSignal
-from PyQt5.QtGui import QIcon
+from PyQt5.QtCore import QObject, QUrl, pyqtSignal
+from PyQt5.QtGui import QDesktopServices, QIcon
 from PyQt5.QtWidgets import QAction, QMenu, QSystemTrayIcon
 
 from core.__version__ import __version__
@@ -35,8 +35,11 @@ class SystemTray(QObject):
         super().__init__(parent)
         self._active = False
         self._shortcut_hints = []
+        self._status = "ожидание"
+        self._update_version = ""
+        self._update_url = ""
         self._tray = QSystemTrayIcon(parent)
-        self._tray.setToolTip(f"TranslateX v{__version__} — ожидание")
+        self._set_tooltip("ожидание")
         self._build_menu()
         self._update_icon()
 
@@ -65,6 +68,12 @@ class SystemTray(QObject):
         menu.addAction(action_fullscreen)
 
         menu.addSeparator()
+
+        # Появляется, когда проверка обновлений нашла более новый релиз.
+        self._action_update = QAction("", menu)
+        self._action_update.setVisible(False)
+        self._action_update.triggered.connect(self._open_update_page)
+        menu.addAction(self._action_update)
 
         action_settings = QAction("⚙  Настройки...", menu)
         action_settings.triggered.connect(self.settings_requested)
@@ -118,21 +127,41 @@ class SystemTray(QObject):
         self._action_toggle.setText(
             "⏹  Остановить перевод" if active else "▶  Начать перевод"
         )
-        tooltip = (
-            f"TranslateX v{__version__} — переводим"
-            if active else f"TranslateX v{__version__} — ожидание"
-        )
-        self._tray.setToolTip(tooltip)
+        self._set_tooltip("переводим" if active else "ожидание")
         self._update_icon()
 
     def set_paused(self, paused: bool) -> None:
         self._action_pause.setText("Возобновить перевод" if paused else "Пауза")
 
     def set_status(self, message: str) -> None:
-        self._tray.setToolTip(f"TranslateX v{__version__} — {message}")
+        self._set_tooltip(message)
+
+    def _set_tooltip(self, status: str) -> None:
+        self._status = status
+        text = f"TranslateX v{__version__} — {status}"
+        if self._update_version:
+            text += f"\nДоступна версия {self._update_version}"
+        self._tray.setToolTip(text)
+
+    def set_update_available(self, version: str, url: str) -> None:
+        """Найден более новый релиз: пункт меню, подсказка и одно уведомление
+        на версию за сеанс. Ничего не скачивается — открывается страница релиза."""
+        is_new = version != self._update_version
+        self._update_version = version
+        self._update_url = url
+        self._action_update.setText(f"⬆  Доступна версия {version} — открыть страницу")
+        self._action_update.setVisible(True)
+        self._set_tooltip(self._status)
+        if is_new:
+            self.notify(
+                f"Доступна версия {version} (установлена {__version__}). "
+                "Страница загрузки — в меню значка.")
+
+    def _open_update_page(self) -> None:
+        if self._update_url:
+            QDesktopServices.openUrl(QUrl(self._update_url))
 
     def set_ocr_loading(self) -> None:
-        self._tray.setToolTip(f"TranslateX v{__version__} — загрузка OCR...")
         self.set_status("загрузка OCR...")
 
     def notify(self, message: str, warning: bool = False) -> None:

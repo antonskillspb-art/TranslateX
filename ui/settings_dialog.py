@@ -6,6 +6,7 @@ import configparser
 import copy
 import io
 import logging
+import threading
 from pathlib import Path
 
 from PyQt5.QtCore import QIODevice, QSaveFile, QSize, pyqtSignal
@@ -16,12 +17,13 @@ from PyQt5.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from core import hardware, local_mt, models
+from core import hardware, local_mt, models, secret_store
 from core.__version__ import __version__
 from core.shortcuts import HOTKEY_DEFAULTS, parse_hotkey
 from core.paths import config_path, user_data_dir
 
 logger = logging.getLogger(__name__)
+
 
 LANGUAGES = [
     # «auto» намеренно НЕ обещает «авто-определение»: EasyOCR требует список
@@ -47,12 +49,14 @@ LANGUAGES = [
 
 class SettingsDialog(QDialog):
     settings_saved = pyqtSignal(configparser.ConfigParser)
+    _availability_checked = pyqtSignal()
 
     def __init__(self, config: configparser.ConfigParser, parent=None):
         super().__init__(parent)
         self._config = copy.deepcopy(config)
         self._gpu_info = hardware.detect_gpu()
         self.setWindowTitle(f"TranslateX v{__version__} — Настройки")
+        self._availability_checked.connect(self._on_availability_checked)
         self._build_ui()
         self._load_values()
         # On a scaled laptop screen the tabs can scroll while Save stays visible.
@@ -260,11 +264,48 @@ class SettingsDialog(QDialog):
             self._local_status.setText("✔ Всё установлено, можно пользоваться.")
             self._download_btn.setVisible(False)
             return
+        self._download_btn.setVisible(True)
+        unpublished = [c for c in missing if models.cached_availability(c) is False]
+        if unpublished:
+            names = ", ".join(c.title for c in unpublished)
+            commands = "<br>".join(
+                f"<code>{c.build_command}</code>" for c in unpublished if c.build_command)
+            self._local_status.setText(
+                f"{names}: готовый файл пока не опубликован, скачать его нельзя. "
+                f"Модель можно подготовить из исходников командой:<br>{commands}")
+            self._download_btn.setText("Как подготовить модель…")
+            return
         size = sum(c.size for c in missing)
         names = ", ".join(c.title for c in missing)
         self._local_status.setText(f"Нужно скачать: {names}.")
         self._download_btn.setText(f"Скачать ({models.format_size(size)})")
-        self._download_btn.setVisible(True)
+        self._probe_availability(missing)
+
+    def _probe_availability(self, missing: list) -> None:
+        """Проверяет в фоне, опубликованы ли модели, чтобы кнопка «Скачать»
+        не обещала загрузку файла, которого нет на сервере."""
+        unknown = [c for c in missing
+                   if c.build_command and models.cached_availability(c) is None]
+        probe = getattr(self, "_probe", None)
+        if not unknown or (probe is not None and probe.is_alive()):
+            return
+
+        def run() -> None:
+            try:
+                for comp in unknown:
+                    models.availability(comp)
+                self._availability_checked.emit()
+            except Exception as e:  # в т.ч. RuntimeError: диалог уже закрыт
+                logger.info(f"Проверка наличия модели не завершена: {e}")
+
+        self._probe = threading.Thread(
+            target=run, name="model-availability", daemon=True)
+        self._probe.start()
+
+    def _on_availability_checked(self) -> None:
+        missing = [c for c in self._required_components() if not c.is_installed()]
+        if any(models.cached_availability(c) is False for c in missing):
+            self._refresh_local_status()
 
     def _browse_models_dir(self) -> None:
         start = self._models_dir.text().strip() or str(models.default_models_dir())
@@ -391,7 +432,7 @@ class SettingsDialog(QDialog):
         self._source_lang.currentIndexChanged.connect(self._refresh_local_status)
         self._target_lang.currentIndexChanged.connect(self._refresh_local_status)
         self._refresh_local_status()
-        self._deepl_key.setText(c.get("translation", "deepl_api_key", fallback=""))
+        self._deepl_key.setText(secret_store.read_deepl_key(c))
 
         self._select_combo(self._backend, c.get("ocr", "backend", fallback="easyocr"))
         self._gpu.setChecked(c.getboolean("ocr", "gpu", fallback=False))
@@ -439,6 +480,11 @@ class SettingsDialog(QDialog):
             return
         # Локальный провайдер без моделей: предлагаем скачать сейчас.
         missing = [x for x in self._required_components() if not x.is_installed()]
+        if any(models.cached_availability(x) is False for x in missing):
+            # Модель не опубликована: вместо обещания «скачать» — инструкция.
+            self._tabs.setCurrentIndex(2)
+            self._download_local()
+            return
         if missing:
             size = models.format_size(sum(x.size for x in missing))
             answer = QMessageBox.question(
@@ -468,7 +514,7 @@ class SettingsDialog(QDialog):
             c.add_section("local")
         c["local"]["llm_device"] = self._llm_device.currentData() or "auto"
         c["local"]["models_dir"] = self._models_dir.text().strip().replace("%", "%%")
-        c["translation"]["deepl_api_key"] = self._deepl_key.text().strip().replace("%", "%%")
+        secret_store.store_deepl_key(c, self._deepl_key.text())
 
         if not c.has_section("ocr"):
             c.add_section("ocr")
