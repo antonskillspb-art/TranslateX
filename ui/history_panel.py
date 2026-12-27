@@ -7,20 +7,26 @@ add_entries() и показывает список последних N уник
 
 Функции:
 - Clear     — очистить историю
-- Export    — сохранить в .txt (через QFileDialog)
+- Export    — сохранить в .txt или .csv (через QFileDialog)
+
+Если задан storage_path, история переживает перезапуск: записи читаются из
+JSON-файла при старте и дописываются в него с задержкой после новых переводов.
 - Close     — скрыть панель (не закрывать QApplication)
 
 Панель non-modal: остаётся поверх окон, не блокирует рамку.
 """
 from __future__ import annotations
 
+import csv
+import json
 import logging
+import os
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Deque, List, Optional, Tuple
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QDialog,
@@ -41,13 +47,17 @@ logger = logging.getLogger(__name__)
 
 # Максимум записей в памяти; при превышении вытесняем старые.
 _MAX_ENTRIES = 500
+# Запись на диск откладывается: перевод обновляется каждые полсекунды.
+_SAVE_DELAY_MS = 2000
 
 
 class HistoryPanel(QDialog):
     """Окно «История переводов»."""
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None,
+                 storage_path: Optional[Path] = None) -> None:
         super().__init__(parent)
+        self._storage_path = Path(storage_path) if storage_path else None
         self.setWindowTitle("История переводов — TranslateX")
         self.setWindowFlags(
             Qt.Window | Qt.WindowStaysOnTopHint
@@ -58,7 +68,13 @@ class HistoryPanel(QDialog):
         self._entries: Deque[Tuple[str, str, str]] = deque(maxlen=_MAX_ENTRIES)
         self._seen_keys: set[Tuple[str, str]] = set()
 
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(_SAVE_DELAY_MS)
+        self._save_timer.timeout.connect(self.flush)
+
         self._build_ui()
+        self._load()
 
         # Esc — скрыть панель (не завершать приложение)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.hide)
@@ -107,6 +123,11 @@ class HistoryPanel(QDialog):
         self._btn_export.clicked.connect(self._on_export)
         btn_row.addWidget(self._btn_export)
 
+        self._btn_export_csv = QPushButton("Экспорт в .csv", self)
+        self._btn_export_csv.setToolTip("Таблица для Excel: время, оригинал, перевод")
+        self._btn_export_csv.clicked.connect(self._on_export_csv)
+        btn_row.addWidget(self._btn_export_csv)
+
         self._btn_close = QPushButton("Закрыть", self)
         self._btn_close.clicked.connect(self.hide)
         btn_row.addWidget(self._btn_close)
@@ -127,7 +148,7 @@ class HistoryPanel(QDialog):
         """
         if not translated_blocks:
             return
-        ts = datetime.now().strftime("%H:%M:%S")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         added = 0
         for b in translated_blocks:
             try:
@@ -151,10 +172,64 @@ class HistoryPanel(QDialog):
             added += 1
         if added:
             self._rebuild_list()
+            if self._storage_path is not None:
+                self._save_timer.start()
 
     def entries(self) -> List[Tuple[str, str, str]]:
         """Read-only снимок истории (для тестов/экспорта)."""
         return list(self._entries)
+
+    # ── Хранение на диске ──────────────────────────────────────────────
+
+    def _load(self) -> None:
+        if self._storage_path is None or not self._storage_path.exists():
+            return
+        try:
+            rows = json.loads(self._storage_path.read_text(encoding="utf-8"))
+            for row in rows[-_MAX_ENTRIES:]:
+                ts, original, translated = (str(x) for x in row)
+                if (original, translated) in self._seen_keys:
+                    continue
+                self._seen_keys.add((original, translated))
+                self._entries.append((ts, original, translated))
+        except (OSError, ValueError, TypeError) as e:
+            # Битый файл не должен мешать запуску; он перезапишется при сохранении.
+            logger.warning(f"Не удалось прочитать историю {self._storage_path}: {e}")
+            self._entries.clear()
+            self._seen_keys.clear()
+        self._rebuild_list()
+
+    def flush(self) -> None:
+        """Записывает историю на диск сейчас (таймер и выход из приложения)."""
+        self._save_timer.stop()
+        if self._storage_path is None:
+            return
+        tmp = self._storage_path.with_name(self._storage_path.name + ".tmp")
+        try:
+            self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps([list(e) for e in self._entries], ensure_ascii=False),
+                encoding="utf-8")
+            os.replace(tmp, self._storage_path)
+        except OSError as e:
+            logger.warning(f"Не удалось сохранить историю {self._storage_path}: {e}")
+
+    # ── Экспорт ────────────────────────────────────────────────────────
+
+    def export_txt(self, path: Path) -> None:
+        with Path(path).open("w", encoding="utf-8") as f:
+            f.write("# TranslateX — история переводов\n")
+            f.write(f"# Экспортировано: {datetime.now().isoformat(timespec='seconds')}\n")
+            f.write(f"# Записей: {len(self._entries)}\n\n")
+            for ts, original, translated in self._entries:
+                f.write(f"[{ts}]\n{original}\n→\n{translated}\n\n")
+
+    def export_csv(self, path: Path) -> None:
+        # BOM и «;» — так файл открывается в русском Excel двойным щелчком.
+        with Path(path).open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f, delimiter=";")
+            writer.writerow(["Время", "Оригинал", "Перевод"])
+            writer.writerows(self._entries)
 
     # ── Handlers ───────────────────────────────────────────────────────
 
@@ -190,29 +265,31 @@ class HistoryPanel(QDialog):
             self._entries.clear()
             self._seen_keys.clear()
             self._rebuild_list()
+            self.flush()
             logger.info("Translation history cleared by user")
 
     def _on_export(self) -> None:
+        self._export("txt", "Текстовые файлы (*.txt)", self.export_txt)
+
+    def _on_export_csv(self) -> None:
+        self._export("csv", "Таблицы CSV (*.csv)", self.export_csv)
+
+    def _export(self, suffix: str, file_filter: str, write) -> None:
         if not self._entries:
             QMessageBox.information(self, "Экспорт", "История пуста.")
             return
-        default_name = datetime.now().strftime("translatex-history-%Y%m%d-%H%M.txt")
+        default_name = datetime.now().strftime(f"translatex-history-%Y%m%d-%H%M.{suffix}")
         path_str, _ = QFileDialog.getSaveFileName(
             self,
             "Экспорт истории",
             default_name,
-            "Текстовые файлы (*.txt);;Все файлы (*.*)",
+            f"{file_filter};;Все файлы (*.*)",
         )
         if not path_str:
             return
         try:
             path = Path(path_str)
-            with path.open("w", encoding="utf-8") as f:
-                f.write("# TranslateX — история переводов\n")
-                f.write(f"# Экспортировано: {datetime.now().isoformat(timespec='seconds')}\n")
-                f.write(f"# Записей: {len(self._entries)}\n\n")
-                for ts, original, translated in self._entries:
-                    f.write(f"[{ts}]\n{original}\n→\n{translated}\n\n")
+            write(path)
             logger.info(f"History exported to {path} ({len(self._entries)} entries)")
             QMessageBox.information(
                 self, "Экспорт",

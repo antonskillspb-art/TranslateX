@@ -12,6 +12,7 @@ TranslateX — Перевод текста с экрана в реальном �
 7. Закрыть рамку — всё скрывается
 """
 import configparser
+import copy
 import logging
 import logging.handlers
 import os
@@ -126,6 +127,7 @@ from PyQt5.QtCore import QObject, QRect, Qt, pyqtSlot, QTimer
 from PyQt5.QtWidgets import QApplication
 
 from core.config_validator import validate_and_fix, log_issues
+from core.hints import AUTO_LANGUAGE_HINT, AutoLanguageHint
 from core.shortcuts import HOTKEY_DEFAULTS, migrate_hotkeys
 from core.pipeline import AppController
 from ui.overlay import TranslationOverlay
@@ -135,7 +137,7 @@ from ui.history_panel import HistoryPanel
 from ui.settings_dialog import SettingsDialog
 from ui.theme import apply_theme
 from ui.tray import SystemTray
-from core.paths import config_path, log_path, user_data_dir, ensure_user_config
+from core.paths import config_path, history_path, log_path, user_data_dir, ensure_user_config
 from utils.dpi_geometry import logical_to_native
 
 # Уровень логирования — переключается переменной окружения TRANSLATEX_LOG=DEBUG
@@ -181,6 +183,8 @@ def load_config() -> configparser.ConfigParser:
     config = configparser.ConfigParser()
     if CONFIG_PATH.exists():
         config.read(str(CONFIG_PATH), encoding="utf-8")
+    # Обучение показываем только на чистой установке, не после обновления.
+    first_run = not config.has_section("general")
     migrate_hotkeys(config)
     defaults = {
         "general": {
@@ -229,7 +233,10 @@ def load_config() -> configparser.ConfigParser:
             # по кэшированным боксам, полный detect каждый 3-й прогон)
             "detector_skip": "true",
         },
-        "ui": {"theme": "auto"},  # auto | light | dark (U3)
+        "ui": {
+            "theme": "auto",  # auto | light | dark (U3)
+            "onboarding_done": "false" if first_run else "true",
+        },
     }
     for section, values in defaults.items():
         if not config.has_section(section):
@@ -266,7 +273,8 @@ class App(QObject):
         self._overlay = TranslationOverlay(opaque_mode=self._overlay_opaque_mode(config))
         self._selector = RegionSelector()
         self._frame = RegionFrame()
-        self._history = HistoryPanel()
+        self._history = HistoryPanel(storage_path=history_path())
+        self._auto_hint = AutoLanguageHint()
         self._tray = SystemTray()
 
         self._ocr_ready = False
@@ -288,6 +296,7 @@ class App(QObject):
         self._wire_overlay(self._overlay)
         # Счётчики в тулбаре фрейма
         self._controller.ocr_progress.connect(self._frame.on_capture_done)
+        self._controller.ocr_progress.connect(self._on_ocr_progress)
         self._controller.translation_progress.connect(self._frame.on_translation_done)
 
         # Сигналы селектора → фрейм
@@ -327,6 +336,38 @@ class App(QObject):
         self._register_hotkeys()
         self._show_default_frame()
         self._qapp.aboutToQuit.connect(self._shutdown)
+        if not config.getboolean("ui", "onboarding_done", fallback=True):
+            # После старта цикла событий: рамка уже на экране, диалог — поверх.
+            QTimer.singleShot(0, self._show_onboarding)
+
+    @pyqtSlot()
+    def _show_onboarding(self) -> None:
+        from ui.onboarding import OnboardingDialog
+        from ui.settings_dialog import save_config
+        keys = self._config["general"]
+        dialog = OnboardingDialog(
+            self._config.get("languages", "source_lang", fallback="auto"),
+            self._config.get("languages", "target_lang", fallback="ru"),
+            keys.get("hotkey_select", ""), keys.get("hotkey_toggle", ""))
+        dialog.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        config = copy.deepcopy(self._config)
+        if dialog.exec_():
+            config["languages"]["source_lang"], config["languages"]["target_lang"] = (
+                dialog.languages())
+        config["ui"]["onboarding_done"] = "true"
+        try:
+            save_config(config)
+        except (OSError, ValueError, configparser.Error) as e:
+            logger.warning(f"Не удалось сохранить config.ini: {e}")
+        self._on_settings_saved(config)
+
+    @pyqtSlot(int)
+    def _on_ocr_progress(self, blocks: int) -> None:
+        source = self._config.get("languages", "source_lang", fallback="auto")
+        if self._auto_hint.observe(blocks, source):
+            self._tray.notify(AUTO_LANGUAGE_HINT)
+            if self._frame.isVisible():
+                self._frame.show_toast("Текст не распознан — выберите исходный язык")
 
     # ── Overlay: режим окна и пересоздание ────────────────────────────
 
@@ -664,6 +705,7 @@ class App(QObject):
         self._frame.refresh_theme()
         self._update_shortcut_hints()
         self._register_hotkeys()
+        self._auto_hint.reset()
 
     # ── Выход ────────────────────────────────────────────────────────
 
@@ -681,6 +723,7 @@ class App(QObject):
         self._close_frame()
         self._overlay.hide()
         self._history.hide()
+        self._history.flush()
         if self._hotkeys is not None:
             self._hotkeys.close()
         self._workers_stopped = self._controller.shutdown()

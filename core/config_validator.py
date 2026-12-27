@@ -224,6 +224,8 @@ def validate_and_fix(config: configparser.ConfigParser) -> List[str]:
     if config.has_section("ui"):
         _check_str(config, "ui", "theme", "auto",
                    issues, allowed={"auto", "light", "dark"}, label="Тема оформления")
+        if config.has_option("ui", "onboarding_done"):
+            _check_bool(config, "ui", "onboarding_done", True, issues)
 
     return issues
 

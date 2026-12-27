@@ -3,11 +3,13 @@ from typing import Tuple
 
 HOTKEY_DEFAULTS = {
     "hotkey_select": "ctrl+alt+f8",
-    "hotkey_toggle": "",
+    "hotkey_toggle": "ctrl+alt+f9",
     "hotkey_pause": "",
-    "hotkey_copy": "",
+    "hotkey_copy": "ctrl+alt+f10",
     "hotkey_fullscreen": "",
 }
+
+HOTKEY_PROFILE = "3"
 
 # An old profile can contain just the two bindings originally shipped in
 # config.ini, or all five after a visit to Settings. Preserve custom choices.
@@ -24,12 +26,29 @@ def migrate_hotkeys(config):
     if not config.has_section("general"):
         config.add_section("general")
     settings = config["general"]
-    if "hotkey_profile" in settings:
+    profile = settings.get("hotkey_profile", "").strip()
+    if profile == HOTKEY_PROFILE:
         return
-    for key, old in _LEGACY_DEFAULTS.items():
-        if settings.get(key, "").strip().lower() == old:
-            settings[key] = HOTKEY_DEFAULTS[key]
-    settings["hotkey_profile"] = "2"
+    if not profile:
+        for key, old in _LEGACY_DEFAULTS.items():
+            if settings.get(key, "").strip().lower() == old:
+                settings[key] = ""
+    # Profile 2 shipped start/stop and copy without a shortcut; give them the
+    # new defaults unless the user already uses that combination elsewhere.
+    for key, default in HOTKEY_DEFAULTS.items():
+        if settings.get(key, "").strip() or not default:
+            continue
+        taken = {_combo(settings.get(other, "")) for other in HOTKEY_DEFAULTS if other != key}
+        if _combo(default) not in taken:
+            settings[key] = default
+    settings["hotkey_profile"] = HOTKEY_PROFILE
+
+
+def _combo(text):
+    try:
+        return parse_hotkey(text)
+    except ValueError:
+        return None
 
 
 MOD_ALT = 0x0001
@@ -89,3 +108,33 @@ def parse_hotkey(text: str) -> Tuple[int, int]:
         # невозможным её набор в любой программе.
         raise ValueError("нужен модификатор (ctrl/alt/shift/win)")
     return mods, vk
+
+
+_KEY_NAMES = {
+    0x20: "space", 0x0D: "enter", 0x09: "tab", 0x1B: "esc", 0x08: "backspace",
+    0x2D: "insert", 0x2E: "delete", 0x24: "home", 0x23: "end",
+    0x21: "pageup", 0x22: "pagedown",
+    0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down",
+    0x13: "pause", 0x2C: "printscreen", 0xBB: "plus", 0xBD: "minus",
+}
+
+
+def format_hotkey(mods: int, vk: int) -> str:
+    """(modifiers, virtual_key) → 'ctrl+alt+f8'; '' for a key parse_hotkey rejects."""
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        name = chr(vk).lower()
+    elif 0x70 <= vk <= 0x87:
+        name = f"f{vk - 0x70 + 1}"
+    else:
+        name = _KEY_NAMES.get(vk)
+    if not name:
+        return ""
+    parts = [label for flag, label in (
+        (MOD_CONTROL, "ctrl"), (MOD_ALT, "alt"), (MOD_SHIFT, "shift"), (MOD_WIN, "win"),
+    ) if mods & flag]
+    text = "+".join(parts + [name])
+    try:
+        parse_hotkey(text)
+    except ValueError:
+        return ""
+    return text
