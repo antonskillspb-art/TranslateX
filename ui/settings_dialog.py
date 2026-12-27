@@ -19,12 +19,13 @@ from PyQt5.QtWidgets import (
 from core import hardware, local_mt, models
 from core.__version__ import __version__
 from core.shortcuts import HOTKEY_DEFAULTS, parse_hotkey
+from core.ocr import DEFAULT_BACKEND, easyocr_available, resolve_backend
 from core.paths import config_path, user_data_dir
 
 logger = logging.getLogger(__name__)
 
 LANGUAGES = [
-    # «auto» намеренно НЕ обещает «авто-определение»: EasyOCR требует список
+    # «auto» намеренно НЕ обещает «авто-определение»: OCR требует список
     # языков заранее, при auto распознаются только латиница + язык перевода.
     ("auto", "Авто (латиница + язык перевода)"),
     ("en", "Английский"),
@@ -279,23 +280,31 @@ class SettingsDialog(QDialog):
         self._refresh_local_status()
         return ok
 
+    def _refresh_gpu_enabled(self, *_args) -> None:
+        self._gpu.setEnabled(self._backend.currentData() == "easyocr")
+
     def _build_tab_ocr(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
 
         self._backend = QComboBox()
-        self._backend.addItem("EasyOCR (torch, по умолчанию)", "easyocr")
-        self._backend.addItem("ONNX (быстрее на CPU, эксперимент)", "onnx")
+        self._backend.addItem("ONNX (встроенный, по умолчанию)", "onnx")
+        # EasyOCR (torch) в дистрибутив не входит: пункт есть, только если
+        # пакет easyocr установлен в окружении (запуск из исходников).
+        if easyocr_available():
+            self._backend.addItem("EasyOCR (torch)", "easyocr")
+        self._backend.currentIndexChanged.connect(self._refresh_gpu_enabled)
         backend_row = QFormLayout()
         backend_row.addRow("Движок распознавания:", self._backend)
         v.addLayout(backend_row)
 
-        self._gpu = QCheckBox("Ускорение на GPU (требуется NVIDIA CUDA)")
+        self._gpu = QCheckBox("Ускорение на GPU (только EasyOCR, требуется NVIDIA CUDA)")
         v.addWidget(self._gpu)
 
         note = QLabel(
             "<small><i>Ускоряет распознавание в 3-5 раз при наличии NVIDIA-видеокарты. "
-            "Нужна установка torch с CUDA и перезапуск приложения.</i></small>"
+            "Работает только с движком EasyOCR: нужна установка easyocr и torch с CUDA. "
+            "Встроенный движок ONNX работает на CPU.</i></small>"
         )
         note.setWordWrap(True)
         v.addWidget(note)
@@ -393,8 +402,10 @@ class SettingsDialog(QDialog):
         self._refresh_local_status()
         self._deepl_key.setText(c.get("translation", "deepl_api_key", fallback=""))
 
-        self._select_combo(self._backend, c.get("ocr", "backend", fallback="easyocr"))
+        self._select_combo(
+            self._backend, resolve_backend(c.get("ocr", "backend", fallback=DEFAULT_BACKEND)))
         self._gpu.setChecked(c.getboolean("ocr", "gpu", fallback=False))
+        self._refresh_gpu_enabled()
         self._group_paragraphs.setChecked(
             c.getboolean("ocr", "group_paragraphs", fallback=True))
         self._confidence.setValue(c.getfloat("overlay", "min_confidence", fallback=0.4))
@@ -472,7 +483,7 @@ class SettingsDialog(QDialog):
 
         if not c.has_section("ocr"):
             c.add_section("ocr")
-        c["ocr"]["backend"] = self._backend.currentData() or "easyocr"
+        c["ocr"]["backend"] = self._backend.currentData() or DEFAULT_BACKEND
         c["ocr"]["gpu"] = "true" if self._gpu.isChecked() else "false"
         c["ocr"]["group_paragraphs"] = (
             "true" if self._group_paragraphs.isChecked() else "false")

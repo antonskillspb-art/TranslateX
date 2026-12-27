@@ -21,29 +21,42 @@ if os.name == "nt":
 # ─── Data files to bundle ───────────────────────────────────────────────────
 added_files = [
     (str(ROOT / "config.ini"),    "."),
-    (str(ROOT / "assets"),        "assets"),
     (str(ROOT / "third_party"),   "third_party"),
 ]
+# assets — без assets/models: ONNX-модели кладутся один раз в models_onnx
+# (иначе ~160 МБ моделей попадали бы в сборку дважды).
+for asset in sorted((ROOT / "assets").iterdir()):
+    if asset.name == "models":
+        continue
+    added_files.append((str(asset), "assets" if asset.is_file() else f"assets/{asset.name}"))
 
-# EasyOCR detection models — included only if already downloaded
-easyocr_model_dir = Path.home() / ".EasyOCR" / "model"
-if easyocr_model_dir.exists():
-    for model_file in easyocr_model_dir.iterdir():
-        if model_file.is_file():
-            added_files.append((str(model_file), "model"))
-
-# PERF-006: ONNX-модели ([ocr].backend=onnx) — если экспортированы
-# (scripts/export_onnx.py). Берём только рантайм-набор: детектор,
-# INT8-распознаватель и метаданные (fp32-распознаватель не нужен).
+# PERF-006: ONNX-модели OCR (scripts/export_onnx.py; build.bat экспортирует
+# их сам, если каталога нет). Это единственный OCR-движок в сборке, поэтому
+# без моделей сборку останавливаем. Рантайм-набор: детектор, INT8-
+# распознаватели и метаданные.
 # Каталог "models_onnx" — его ищет core.ocr_backends.onnx_backend.find_model_dir.
+import json
 onnx_model_dir = ROOT / "assets" / "models" / "onnx"
-if onnx_model_dir.exists():
-    for name in ("craft.onnx", "recognizer.int8.onnx", "meta.json"):
-        f = onnx_model_dir / name
-        if f.exists():
-            added_files.append((str(f), "models_onnx"))
+_meta_path = onnx_model_dir / "meta.json"
+if not _meta_path.exists():
+    raise SystemExit(
+        "[build.spec] Нет OCR-моделей в assets/models/onnx. Выполните:\n"
+        "    pip install -r requirements-export.txt\n"
+        "    python scripts/export_onnx.py")
+_meta = json.loads(_meta_path.read_text(encoding="utf-8"))
+if "recognizers" not in _meta:
+    raise SystemExit(
+        "[build.spec] assets/models/onnx/meta.json устаревшего формата — "
+        "переэкспортируйте: python scripts/export_onnx.py")
+_onnx_files = ["meta.json", _meta.get("detector", "craft.onnx")]
+_onnx_files += [spec["file"] for spec in _meta["recognizers"].values()]
+for name in _onnx_files:
+    f = onnx_model_dir / name
+    if not f.exists():
+        raise SystemExit(f"[build.spec] Нет файла модели {f} — переэкспортируйте модели")
+    added_files.append((str(f), "models_onnx"))
 
-# ─── Hidden imports (PyQt5 + EasyOCR internals) ────────────────────────────
+# ─── Hidden imports ────────────────────────────
 hidden_imports = [
     # Qt
     "PyQt5",
@@ -51,15 +64,6 @@ hidden_imports = [
     "PyQt5.QtGui",
     "PyQt5.QtWidgets",
     "PyQt5.sip",
-    # EasyOCR
-    "easyocr",
-    "easyocr.detection",
-    "easyocr.recognition",
-    "easyocr.utils",
-    "easyocr.config",
-    # Torch
-    "torch",
-    "torchvision",
     # PIL
     "PIL",
     "PIL.Image",
@@ -71,8 +75,12 @@ hidden_imports = [
     # mss
     "mss",
     "mss.windows",
-    # ONNX-бэкенд (PERF-006); scipy.ndimage нужен vendored-постпроцессингу
+    # ONNX-бэкенд OCR (PERF-006); scipy.ndimage нужен vendored-постпроцессингу,
+    # bidi — порядок чтения арабского текста
     "onnxruntime",
+    "cv2",
+    "bidi",
+    "bidi.algorithm",
     # локальный перевод OPUS-MT
     "ctranslate2",
     "sentencepiece",
@@ -106,16 +114,17 @@ a = Analysis(
         "notebook",
         "jupyter",
         "pytest",
-        # ВНИМАНИЕ: scipy НЕ исключать — EasyOCR требует scipy.
-        # ВНИМАНИЕ: torch.distributions/testing/onnx НЕ исключать —
-        # их отсутствие ломает `import torch` в frozen-сборке.
-        "torch.utils.tensorboard",
+        # ВНИМАНИЕ: scipy НЕ исключать — нужен OCR-постпроцессингу (scipy.ndimage).
+        # ── torch и EasyOCR в сборку НЕ входят (экономия ~350 МБ на диске) ──
+        # Они нужны только dev-скрипту export_onnx.py и могут стоять в
+        # окружении сборки; рантайм использует чистый onnxruntime.
+        "torch",
+        "torchvision",
         "torchaudio",
-        "skimage.io._plugins",
-        # ── Обрезаем экспортную цепочку torch.onnx → onnxscript ────────
-        # onnxscript/onnx нужны только dev-скрипту export_onnx.py; рантайм
-        # использует чистый onnxruntime. Без этих excludes PyInstaller
-        # тащит transformers/openai/sklearn и падает на onnxscript.
+        "easyocr",
+        "skimage",
+        "sympy",
+        "networkx",
         "onnxscript",
         "onnx",
         "onnx_ir",
@@ -158,9 +167,10 @@ a = Analysis(
 
 # ─── Фильтр бинарников: убираем дублирующиеся MSVC CRT из PyQt5/Qt5/bin ──────
 # PyQt5 приносит свою старую версию MSVCP140.dll/VCRUNTIME140.dll (v14.26),
-# которая конфликтует с новой версией от torch (v14.50).
-# Если Qt-версия загружается первой, c10.dll в torch падает с WinError 1114
-# (DllMain returned FALSE) — ключевая причина бага.
+# которая конфликтует с новой версией, нужной onnxruntime/ctranslate2.
+# Если Qt-версия загружается первой, их DllMain падает с WinError 1114.
+# Копии из PyQt5 убираем, только если в корне сборки есть другая (новая)
+# копия той же DLL — иначе приложение осталось бы без CRT.
 _DUP_CRT_NAMES = {
     "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
     "msvcp140_1.dll", "msvcp140_2.dll",
@@ -168,11 +178,16 @@ _DUP_CRT_NAMES = {
 def _strip_dup_crt(entries, label):
     out = []
     removed = []
+    root_crt = {
+        e[0].lower() for e in list(a.binaries) + list(a.datas)
+        if e[0].lower() in _DUP_CRT_NAMES
+    }
     for entry in entries:
         dst = entry[0]
         name = os.path.basename(dst).lower()
         path_lower = dst.replace("\\", "/").lower()
-        if name in _DUP_CRT_NAMES and "pyqt5/qt5/bin" in path_lower:
+        if (name in _DUP_CRT_NAMES and "pyqt5/qt5/bin" in path_lower
+                and name in root_crt):
             removed.append(dst)
             continue
         out.append(entry)
@@ -207,7 +222,7 @@ exe = EXE(
     icon=str(ROOT / "assets" / "icon.ico"),
     version="version_info.txt" if (ROOT / "version_info.txt").exists() else None,
 )
-# UPX отключён, потому что на больших torch-сборках он вешает PyInstaller (deadlock).
+# UPX отключён: на больших сборках он вешал PyInstaller (deadlock) и ломает Qt/onnxruntime DLL.
 
 coll = COLLECT(
     exe,

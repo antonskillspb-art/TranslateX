@@ -21,16 +21,21 @@ PyInstaller 5.x, Inno Setup 6, Windows DLL-аде, code-signing.
 - `build.spec` — фильтр дублирующих CRT DLL из `PyQt5/Qt5/bin`:
   `_DUP_CRT_NAMES` + `_strip_dup_crt(a.binaries)` и `a.datas`.
 - `main.py` — блок preload (`os.add_dll_directory` + `ctypes.WinDLL`
-  для torch CRT и `c10.dll`/`torch_cpu.dll`).
+  для MSVC CRT из `_internal/`). torch в сборку не входит.
+- `assets/models/onnx/` — OCR-модели (не в git): `scripts/export_onnx.py`,
+  `build.bat` экспортирует их сам; без них `build.spec` останавливает сборку.
 - `installer.iss` — Inno Setup со включённым VC++ Redistributable.
 
 ## Инварианты (НИКОГДА не ломать)
 
 1. **`Qt.AA_DisableHighDpiScaling`** — обязательно в `main.py::main()`,
    иначе mss рассинхронится с Qt координатами.
-2. **Preload torch CRT ПЕРЕД import torch** — иначе `WinError 1114`.
+2. **Preload CRT из `_internal/` ПЕРЕД import PyQt5** — иначе
+   onnxruntime/ctranslate2 могут упасть с `WinError 1114`.
 3. **Фильтр CRT DLL в build.spec** — убираем старые копии от PyQt5,
-   оставляем версию от torch (они новее).
+   если в корне сборки есть более новая копия.
+3a. **torch/easyocr — в `excludes`**, не в `hiddenimports`: OCR работает
+   на onnxruntime, torch нужен только `scripts/export_onnx.py`.
 4. **`onedir`, не `onefile`** — onefile ломает preload и тормозит старт.
 5. Inno Setup: `AppId` = GUID (не меняй), `VersionInfoVersion` = из
    `__init__.py`, upgrade поверх старой версии должен работать.

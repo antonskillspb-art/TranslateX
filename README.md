@@ -16,10 +16,14 @@ TranslateX распознаёт текст в выбранной области 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-export.txt
+.\.venv\Scripts\python.exe scripts\export_onnx.py
 .\.venv\Scripts\python.exe main.py
 ```
 
-При запуске появится рамка захвата. При первом нажатии **Старт** EasyOCR может скачать модели распознавания. Для этой загрузки нужен интернет.
+Вторая и третья команды нужны один раз: они скачивают модели распознавания EasyOCR и сохраняют их в формате ONNX в `assets\models\onnx` (нужен интернет, около 160 МБ на диске). Пакеты `torch` и `easyocr` из `requirements-export.txt` используются только для этого экспорта. Само приложение распознаёт текст через ONNX Runtime, и в готовую сборку `torch` не входит. Модели уже есть в установщике и переносимой версии.
+
+При запуске появится рамка захвата.
 
 ## Как перевести область экрана
 
@@ -44,7 +48,7 @@ py -3.12 -m venv .venv
 
 ## Сборка и тесты
 
-Следующая команда собирает приложение из созданного выше окружения. Запустите её в корне проекта.
+Следующая команда собирает приложение из созданного выше окружения. Запустите её в корне проекта. Если моделей распознавания в `assets\models\onnx` ещё нет, скрипт сам установит `requirements-export.txt` и экспортирует их.
 
 ```powershell
 cmd /c "call .venv\Scripts\activate.bat && build.bat"

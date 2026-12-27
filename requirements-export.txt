@@ -1,0 +1,9 @@
+# Dev-only: экспорт OCR-моделей EasyOCR в ONNX (scripts/export_onnx.py).
+# В дистрибутив эти пакеты не попадают (см. excludes в build.spec).
+# CPU-колёса torch (CUDA-сборка на порядок больше и для экспорта не нужна):
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+easyocr>=1.7.0
+onnx>=1.15.0
+onnxruntime>=1.17.0

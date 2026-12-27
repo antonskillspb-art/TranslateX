@@ -69,7 +69,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ; Minimum Windows version: Windows 10
 MinVersion=10.0
 
-; TranslateX — 64-битное приложение (torch). Ставим в «настоящий» Program Files
+; TranslateX — 64-битное приложение. Ставим в «настоящий» Program Files
 ; и работаем с 64-битным представлением реестра.
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

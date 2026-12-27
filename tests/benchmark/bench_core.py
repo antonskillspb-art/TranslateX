@@ -11,8 +11,8 @@ import statistics
 import time
 from typing import Callable, Dict, List
 
-# Как в main.py: KMP-разрешение и torch ДО PyQt5, иначе c10.dll падает
-# с WinError 1114 (конфликт CRT/OMP DLL между PyQt5 и torch).
+# torch (нужен только сравнительному бенчмарку EasyOCR, если установлен)
+# должен импортироваться ДО PyQt5, иначе c10.dll падает с WinError 1114.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 try:
     import torch  # noqa: F401
