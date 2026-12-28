@@ -1,14 +1,15 @@
 """
-OCR worker using EasyOCR.
+OCR worker.
 Runs in a dedicated QThread to avoid blocking the Qt event loop.
-EasyOCR Reader is initialized once (slow ~3-10s) before first use.
+The reader is initialized once (slow, seconds) before first use.
+
+Движок по умолчанию — torch-free ONNX (core.ocr_backends.onnx_backend).
+EasyOCR (torch) остаётся необязательным: в дистрибутив он не входит и
+используется, только если пакет easyocr установлен в окружении.
 """
+import importlib.util
 import logging
-import os
-import shutil
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -16,51 +17,31 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 logger = logging.getLogger(__name__)
 
-
-def _bundled_model_dir() -> Optional[Path]:
-    """
-    Папка с моделями, вшитыми в сборку PyInstaller.
-    В onedir-сборке data-файлы с dest "model" лежат в <_MEIPASS>/model.
-    В dev-режиме (не frozen) вернёт None.
-    """
-    base = getattr(sys, "_MEIPASS", None)
-    if not base:
-        return None
-    d = Path(base) / "model"
-    return d if d.is_dir() else None
+DEFAULT_BACKEND = "onnx"
 
 
-def ensure_bundled_models() -> None:
-    """
-    Копирует вшитые в .exe модели EasyOCR в пользовательскую папку
-    ~/.EasyOCR/model, если их там ещё нет.
-
-    Зачем: EasyOCR по умолчанию ищет (и качает) модели в ~/.EasyOCR/model.
-    Мы кладём базовые модели (детектор CRAFT + cyrillic_g2, покрывающий ru+en)
-    прямо в дистрибутив, чтобы первый запуск работал офлайн — без скачивания
-    ~100 МБ. Недостающие модели для других языков EasyOCR при необходимости
-    докачает в эту же (записываемую) папку штатным образом.
-    """
-    src = _bundled_model_dir()
-    if src is None:
-        return  # dev-режим — ничего не копируем
-    dst = Path.home() / ".EasyOCR" / "model"
+def easyocr_available() -> bool:
+    """Установлен ли необязательный пакет easyocr (без его импорта)."""
     try:
-        dst.mkdir(parents=True, exist_ok=True)
-        for model_file in src.iterdir():
-            if not model_file.is_file():
-                continue
-            target = dst / model_file.name
-            if not target.exists():
-                shutil.copy2(model_file, target)
-                logger.info(f"Bundled OCR model installed: {model_file.name}")
-    except Exception as e:
-        logger.warning(f"Could not pre-install bundled OCR models: {e}")
+        return importlib.util.find_spec("easyocr") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def resolve_backend(backend: Optional[str]) -> str:
+    """Движок, который реально будет использован для значения из конфига.
+
+    «easyocr» из конфига старых версий в сборке без torch → onnx.
+    """
+    backend = (backend or DEFAULT_BACKEND).strip().lower()
+    if backend == "easyocr" and easyocr_available():
+        return "easyocr"
+    return "onnx"
 
 
 def preprocess_for_ocr(image: np.ndarray, mode: str = "auto"):
     """
-    PERF-002: даунсэмпл кадра перед EasyOCR. CRAFT-детектор масштабируется
+    PERF-002: даунсэмпл кадра перед OCR. CRAFT-детектор масштабируется
     ~квадратично по площади: сжатие 1440p → 720p даёт ×2-4 на CPU.
 
     mode:
@@ -108,7 +89,7 @@ class TextBlock:
 
 class OcrWorker(QThread):
     """
-    Processes screen captures with EasyOCR and emits detected text blocks.
+    Processes screen captures with the OCR reader and emits detected text blocks.
     One instance lives for the lifetime of the app; jobs are submitted via process().
     """
     ocr_complete = pyqtSignal(object)   # list[TextBlock]
@@ -116,7 +97,7 @@ class OcrWorker(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, languages: List[str], min_confidence: float = 0.4,
-                 use_gpu: bool = False, backend: str = "easyocr", parent=None):
+                 use_gpu: bool = False, backend: str = DEFAULT_BACKEND, parent=None):
         super().__init__(parent)
         self._languages = languages
         self._min_confidence = min_confidence
@@ -124,46 +105,49 @@ class OcrWorker(QThread):
         self._backend = backend
         self._reader = None
 
-    def _try_init_onnx(self) -> bool:
-        """PERF-006: torch-free бэкенд на onnxruntime. False → фоллбэк easyocr."""
-        try:
-            from core.ocr_backends.onnx_backend import OnnxReader, find_model_dir
-            model_dir = find_model_dir()
-            if model_dir is None:
-                logger.warning(
-                    "ONNX-модели не найдены (сгенерируйте scripts/export_onnx.py) "
-                    "— фоллбэк на EasyOCR")
-                return False
-            self._reader = OnnxReader(model_dir, languages=self._languages)
-            logger.info("ONNX OCR backend ready")
-            return True
-        except Exception as e:
-            logger.warning(f"ONNX backend init failed ({e}) — фоллбэк на EasyOCR")
-            return False
+    def _init_onnx(self) -> None:
+        """PERF-006: torch-free бэкенд на onnxruntime."""
+        from core.ocr_backends.onnx_backend import OnnxReader, find_model_dir
+        model_dir = find_model_dir()
+        if model_dir is None:
+            raise FileNotFoundError(
+                "не найдены модели распознавания (models_onnx). "
+                "Переустановите приложение; при запуске из исходников — "
+                "python scripts/export_onnx.py")
+        self._reader = OnnxReader(model_dir, languages=self._languages)
+        logger.info("ONNX OCR backend ready")
+
+    def _init_easyocr(self) -> None:
+        import easyocr
+        logger.info(f"Initializing EasyOCR for languages: {self._languages}")
+        logger.info(f"GPU acceleration: {'enabled' if self._use_gpu else 'disabled'}")
+        self._reader = easyocr.Reader(
+            self._languages,
+            gpu=self._use_gpu,
+            verbose=False,
+        )
+        logger.info("EasyOCR ready")
 
     def run(self) -> None:
         """Initialize the reader. Inference runs on separate OcrJobThreads."""
-        if self._backend == "onnx" and self._try_init_onnx():
-            self.ready.emit()
-            return
+        backend = resolve_backend(self._backend)
+        if backend != (self._backend or "").strip().lower():
+            logger.info(f"OCR backend '{self._backend}' недоступен — используется {backend}")
         try:
-            import easyocr
-            # Скопировать вшитые модели в ~/.EasyOCR/model, чтобы первый запуск
-            # шёл офлайн (без скачивания ~100 МБ) для базовых языков.
-            ensure_bundled_models()
-            logger.info(f"Initializing EasyOCR for languages: {self._languages}")
-            logger.info(f"GPU acceleration: {'enabled' if self._use_gpu else 'disabled'}")
-            self._reader = easyocr.Reader(
-                self._languages,
-                gpu=self._use_gpu,
-                verbose=False,
-            )
-            logger.info("EasyOCR ready")
+            if backend == "easyocr":
+                self._init_easyocr()
+            else:
+                try:
+                    self._init_onnx()
+                except Exception as e:
+                    if not easyocr_available():
+                        raise
+                    logger.warning(f"ONNX backend init failed ({e}) — фоллбэк на EasyOCR")
+                    self._init_easyocr()
             self.ready.emit()
         except Exception as e:
-            logger.error(f"EasyOCR init failed: {e}")
+            logger.error(f"OCR init failed ({backend}): {e}")
             self.error.emit(str(e))
-            return
 
     def stop(self) -> None:
         # A model load in native code can take seconds. Retire the reader

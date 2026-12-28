@@ -14,9 +14,10 @@ from PyQt5.QtWidgets import QApplication
 
 from core import local_llm, local_mt, models
 from core.cache import TranslationCache, normalize_text
+from core import secret_store
 from core.capture import capture_to_numpy
 from core.inpaint import apply_bg_colors
-from core.ocr import OcrWorker, OcrJobThread, TextBlock
+from core.ocr import DEFAULT_BACKEND, OcrWorker, OcrJobThread, TextBlock
 from core.paragraphs import group_paragraphs
 from core.translator import TranslationJobThread, TranslatedBlock, is_already_in_lang
 
@@ -109,10 +110,9 @@ class AppController(QObject):
         )
 
         # PERF-003: OCR worker создаётся ЛЕНИВО при первом start().
-        # EasyOCR + модели — это секунды загрузки и сотни МБ RAM; пока
+        # OCR-движок + модели — это секунды загрузки и сотни МБ RAM; пока
         # пользователь не запустил перевод, они не нужны (быстрый cold start,
-        # лёгкий idle в трее). Примечание: torch всё равно импортируется в
-        # main.py до PyQt5 (DLL-порядок), так что экономия — Reader и модели.
+        # лёгкий idle в трее).
         self._ocr_worker: Optional[OcrWorker] = None
 
         # Capture timer (single-shot: event-driven reschedule после завершения
@@ -153,7 +153,7 @@ class AppController(QObject):
         if source != "auto":
             langs.add(source[:2])
         else:
-            # «Авто» — НЕ автоопределение: EasyOCR требует список языков до
+            # «Авто» — НЕ автоопределение: OCR требует список языков до
             # инициализации Reader'а. Фактически распознаются en + target;
             # CJK/арабский при auto не распознаются вовсе (это отражено в UI).
             logger.info(
@@ -235,7 +235,7 @@ class AppController(QObject):
             languages=langs,
             min_confidence=self._config.getfloat("overlay", "min_confidence", fallback=0.4),
             use_gpu=self._config.getboolean("ocr", "gpu", fallback=False),
-            backend=self._config.get("ocr", "backend", fallback="easyocr"),
+            backend=self._config.get("ocr", "backend", fallback=DEFAULT_BACKEND),
             parent=self,
         )
         self._ocr_worker.ready.connect(self._on_ocr_ready)
@@ -326,7 +326,7 @@ class AppController(QObject):
         """Apply updated settings without restarting."""
         old_langs = set(self._ocr_languages())
         old_gpu = self._config.getboolean("ocr", "gpu", fallback=False)
-        old_backend = self._config.get("ocr", "backend", fallback="easyocr")
+        old_backend = self._config.get("ocr", "backend", fallback=DEFAULT_BACKEND)
         old_provider = self._provider()
         previous = self._config
         self._config = config
@@ -362,14 +362,14 @@ class AppController(QObject):
         if self._retry_timer.isActive():
             self._retry_timer.start(0)
 
-        # Смена языков или GPU требует пересоздания EasyOCR Reader'а —
+        # Смена языков или GPU требует пересоздания OCR Reader'а —
         # раньше настройка молча не применялась до перезапуска приложения.
         # Lazy-load делает рестарт дешёвым: убиваем воркер, следующий
         # start() поднимет его с новыми параметрами (и продолжит перевод,
         # если он был активен).
         new_langs = set(self._ocr_languages())
         new_gpu = config.getboolean("ocr", "gpu", fallback=False)
-        new_backend = config.get("ocr", "backend", fallback="easyocr")
+        new_backend = config.get("ocr", "backend", fallback=DEFAULT_BACKEND)
         if self._ocr_worker is not None and (
             new_langs != old_langs or new_gpu != old_gpu or new_backend != old_backend
         ):
@@ -482,7 +482,7 @@ class AppController(QObject):
             if not self._warned_not_ready:
                 logger.warning(
                     f"Tick #{self._tick_count}: OCR reader not ready yet, "
-                    "waiting for EasyOCR to finish loading models..."
+                    "waiting for OCR to finish loading models..."
                 )
                 self.status_message.emit("Загрузка OCR… подождите")
                 self._warned_not_ready = True
@@ -741,7 +741,7 @@ class AppController(QObject):
             target_lang=self._config.get("languages", "target_lang", fallback="ru"),
             source_lang=self._config.get("languages", "source_lang", fallback="auto"),
             provider=self._config.get("translation", "provider", fallback="google"),
-            deepl_api_key=self._config.get("translation", "deepl_api_key", fallback=""),
+            deepl_api_key=secret_store.read_deepl_key(self._config),
             cache=self._cache,
             parent=self,
             cache_only=cache_only,

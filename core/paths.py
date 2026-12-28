@@ -49,6 +49,10 @@ def cache_path() -> Path:
     return _base_dir() / "cache.json"
 
 
+def history_path() -> Path:
+    return _base_dir() / "history.json"
+
+
 def bundled_default_config() -> Optional[Path]:
     """Дефолтный config.ini, вшитый в сборку (в dev — из корня репозитория)."""
     base = getattr(sys, "_MEIPASS", None)

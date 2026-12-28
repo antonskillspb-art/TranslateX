@@ -6,6 +6,7 @@ import configparser
 import copy
 import io
 import logging
+import threading
 from pathlib import Path
 
 from PyQt5.QtCore import QIODevice, QSaveFile, QSize, pyqtSignal
@@ -16,15 +17,18 @@ from PyQt5.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from core import hardware, local_mt, models
+ main
 from core.__version__ import __version__
 from core.shortcuts import HOTKEY_DEFAULTS, parse_hotkey
+from core.ocr import DEFAULT_BACKEND, easyocr_available, resolve_backend
 from core.paths import config_path, user_data_dir
+from ui.hotkey_edit import HotkeyEdit
 
 logger = logging.getLogger(__name__)
 
+
 LANGUAGES = [
-    # «auto» намеренно НЕ обещает «авто-определение»: EasyOCR требует список
+    # «auto» намеренно НЕ обещает «авто-определение»: OCR требует список
     # языков заранее, при auto распознаются только латиница + язык перевода.
     ("auto", "Авто (латиница + язык перевода)"),
     ("en", "Английский"),
@@ -45,14 +49,27 @@ LANGUAGES = [
 ]
 
 
+def save_config(config: configparser.ConfigParser) -> None:
+    """Атомарно пишет config.ini; бросает OSError, если записать не удалось."""
+    user_data_dir()  # гарантируем существование %APPDATA%\TranslateX
+    contents = io.StringIO()
+    config.write(contents)
+    data = contents.getvalue().encode("utf-8")
+    f = QSaveFile(str(config_path()))
+    if not f.open(QIODevice.WriteOnly) or f.write(data) != len(data) or not f.commit():
+        raise OSError(f.errorString())
+
+
 class SettingsDialog(QDialog):
     settings_saved = pyqtSignal(configparser.ConfigParser)
+    _availability_checked = pyqtSignal()
 
     def __init__(self, config: configparser.ConfigParser, parent=None):
         super().__init__(parent)
         self._config = copy.deepcopy(config)
         self._gpu_info = hardware.detect_gpu()
         self.setWindowTitle(f"TranslateX v{__version__} — Настройки")
+        self._availability_checked.connect(self._on_availability_checked)
         self._build_ui()
         self._load_values()
         # On a scaled laptop screen the tabs can scroll while Save stays visible.
@@ -88,24 +105,19 @@ class SettingsDialog(QDialog):
         w = QWidget()
         form = QFormLayout(w)
 
-        self._hk_select = QLineEdit()
-        self._hk_select.setPlaceholderText("Отключено")
+        self._hk_select = HotkeyEdit()
         form.addRow("Горячая клавиша — выбор области:", self._hk_select)
 
-        self._hk_toggle = QLineEdit()
-        self._hk_toggle.setPlaceholderText("Отключено")
+        self._hk_toggle = HotkeyEdit()
         form.addRow("Горячая клавиша — вкл/выкл перевод:", self._hk_toggle)
 
-        self._hk_pause = QLineEdit()
-        self._hk_pause.setPlaceholderText("Отключено")
+        self._hk_pause = HotkeyEdit()
         form.addRow("Горячая клавиша — пауза:", self._hk_pause)
 
-        self._hk_copy = QLineEdit()
-        self._hk_copy.setPlaceholderText("Отключено")
+        self._hk_copy = HotkeyEdit()
         form.addRow("Горячая клавиша — скопировать перевод:", self._hk_copy)
 
-        self._hk_fullscreen = QLineEdit()
-        self._hk_fullscreen.setPlaceholderText("Отключено")
+        self._hk_fullscreen = HotkeyEdit()
         form.addRow("Горячая клавиша — перевести весь экран:", self._hk_fullscreen)
 
         self._interval = QSpinBox()
@@ -119,6 +131,10 @@ class SettingsDialog(QDialog):
         )
         note.setWordWrap(True)
         form.addRow(note)
+
+        self._autostart = QCheckBox("Запускать TranslateX при входе в Windows")
+        self._autostart.setEnabled(autostart.is_supported())
+        form.addRow(self._autostart)
         return w
 
     def _build_tab_languages(self) -> QWidget:
@@ -260,11 +276,48 @@ class SettingsDialog(QDialog):
             self._local_status.setText("✔ Всё установлено, можно пользоваться.")
             self._download_btn.setVisible(False)
             return
+        self._download_btn.setVisible(True)
+        unpublished = [c for c in missing if models.cached_availability(c) is False]
+        if unpublished:
+            names = ", ".join(c.title for c in unpublished)
+            commands = "<br>".join(
+                f"<code>{c.build_command}</code>" for c in unpublished if c.build_command)
+            self._local_status.setText(
+                f"{names}: готовый файл пока не опубликован, скачать его нельзя. "
+                f"Модель можно подготовить из исходников командой:<br>{commands}")
+            self._download_btn.setText("Как подготовить модель…")
+            return
         size = sum(c.size for c in missing)
         names = ", ".join(c.title for c in missing)
         self._local_status.setText(f"Нужно скачать: {names}.")
         self._download_btn.setText(f"Скачать ({models.format_size(size)})")
-        self._download_btn.setVisible(True)
+        self._probe_availability(missing)
+
+    def _probe_availability(self, missing: list) -> None:
+        """Проверяет в фоне, опубликованы ли модели, чтобы кнопка «Скачать»
+        не обещала загрузку файла, которого нет на сервере."""
+        unknown = [c for c in missing
+                   if c.build_command and models.cached_availability(c) is None]
+        probe = getattr(self, "_probe", None)
+        if not unknown or (probe is not None and probe.is_alive()):
+            return
+
+        def run() -> None:
+            try:
+                for comp in unknown:
+                    models.availability(comp)
+                self._availability_checked.emit()
+            except Exception as e:  # в т.ч. RuntimeError: диалог уже закрыт
+                logger.info(f"Проверка наличия модели не завершена: {e}")
+
+        self._probe = threading.Thread(
+            target=run, name="model-availability", daemon=True)
+        self._probe.start()
+
+    def _on_availability_checked(self) -> None:
+        missing = [c for c in self._required_components() if not c.is_installed()]
+        if any(models.cached_availability(c) is False for c in missing):
+            self._refresh_local_status()
 
     def _browse_models_dir(self) -> None:
         start = self._models_dir.text().strip() or str(models.default_models_dir())
@@ -279,23 +332,31 @@ class SettingsDialog(QDialog):
         self._refresh_local_status()
         return ok
 
+    def _refresh_gpu_enabled(self, *_args) -> None:
+        self._gpu.setEnabled(self._backend.currentData() == "easyocr")
+
     def _build_tab_ocr(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
 
         self._backend = QComboBox()
-        self._backend.addItem("EasyOCR (torch, по умолчанию)", "easyocr")
-        self._backend.addItem("ONNX (быстрее на CPU, эксперимент)", "onnx")
+        self._backend.addItem("ONNX (встроенный, по умолчанию)", "onnx")
+        # EasyOCR (torch) в дистрибутив не входит: пункт есть, только если
+        # пакет easyocr установлен в окружении (запуск из исходников).
+        if easyocr_available():
+            self._backend.addItem("EasyOCR (torch)", "easyocr")
+        self._backend.currentIndexChanged.connect(self._refresh_gpu_enabled)
         backend_row = QFormLayout()
         backend_row.addRow("Движок распознавания:", self._backend)
         v.addLayout(backend_row)
 
-        self._gpu = QCheckBox("Ускорение на GPU (требуется NVIDIA CUDA)")
+        self._gpu = QCheckBox("Ускорение на GPU (только EasyOCR, требуется NVIDIA CUDA)")
         v.addWidget(self._gpu)
 
         note = QLabel(
             "<small><i>Ускоряет распознавание в 3-5 раз при наличии NVIDIA-видеокарты. "
-            "Нужна установка torch с CUDA и перезапуск приложения.</i></small>"
+            "Работает только с движком EasyOCR: нужна установка easyocr и torch с CUDA. "
+            "Встроенный движок ONNX работает на CPU.</i></small>"
         )
         note.setWordWrap(True)
         v.addWidget(note)
@@ -375,6 +436,8 @@ class SettingsDialog(QDialog):
         self._hk_fullscreen.setText(
             c.get("general", "hotkey_fullscreen", fallback=HOTKEY_DEFAULTS["hotkey_fullscreen"]))
         self._interval.setValue(c.getint("general", "capture_interval_ms", fallback=1500))
+        self._autostart_was = autostart.is_enabled()
+        self._autostart.setChecked(self._autostart_was)
 
         src = c.get("languages", "source_lang", fallback="auto")
         tgt = c.get("languages", "target_lang", fallback="ru")
@@ -391,10 +454,12 @@ class SettingsDialog(QDialog):
         self._source_lang.currentIndexChanged.connect(self._refresh_local_status)
         self._target_lang.currentIndexChanged.connect(self._refresh_local_status)
         self._refresh_local_status()
-        self._deepl_key.setText(c.get("translation", "deepl_api_key", fallback=""))
+        self._deepl_key.setText(secret_store.read_deepl_key(c))
 
-        self._select_combo(self._backend, c.get("ocr", "backend", fallback="easyocr"))
+        self._select_combo(
+            self._backend, resolve_backend(c.get("ocr", "backend", fallback=DEFAULT_BACKEND)))
         self._gpu.setChecked(c.getboolean("ocr", "gpu", fallback=False))
+        self._refresh_gpu_enabled()
         self._group_paragraphs.setChecked(
             c.getboolean("ocr", "group_paragraphs", fallback=True))
         self._confidence.setValue(c.getfloat("overlay", "min_confidence", fallback=0.4))
@@ -439,6 +504,11 @@ class SettingsDialog(QDialog):
             return
         # Локальный провайдер без моделей: предлагаем скачать сейчас.
         missing = [x for x in self._required_components() if not x.is_installed()]
+        if any(models.cached_availability(x) is False for x in missing):
+            # Модель не опубликована: вместо обещания «скачать» — инструкция.
+            self._tabs.setCurrentIndex(2)
+            self._download_local()
+            return
         if missing:
             size = models.format_size(sum(x.size for x in missing))
             answer = QMessageBox.question(
@@ -468,11 +538,11 @@ class SettingsDialog(QDialog):
             c.add_section("local")
         c["local"]["llm_device"] = self._llm_device.currentData() or "auto"
         c["local"]["models_dir"] = self._models_dir.text().strip().replace("%", "%%")
-        c["translation"]["deepl_api_key"] = self._deepl_key.text().strip().replace("%", "%%")
+        secret_store.store_deepl_key(c, self._deepl_key.text())
 
         if not c.has_section("ocr"):
             c.add_section("ocr")
-        c["ocr"]["backend"] = self._backend.currentData() or "easyocr"
+        c["ocr"]["backend"] = self._backend.currentData() or DEFAULT_BACKEND
         c["ocr"]["gpu"] = "true" if self._gpu.isChecked() else "false"
         c["ocr"]["group_paragraphs"] = (
             "true" if self._group_paragraphs.isChecked() else "false")
@@ -490,18 +560,22 @@ class SettingsDialog(QDialog):
         c["ui"]["theme"] = self._theme.currentData() or "auto"
 
         try:
-            user_data_dir()  # гарантируем существование %APPDATA%\TranslateX
-            cfg_path = config_path()
-            contents = io.StringIO()
-            c.write(contents)
-            data = contents.getvalue().encode("utf-8")
-            f = QSaveFile(str(cfg_path))
-            if not f.open(QIODevice.WriteOnly) or f.write(data) != len(data) or not f.commit():
-                raise OSError(f.errorString())
+            save_config(c)
         except (OSError, ValueError, configparser.Error) as e:
             logger.warning(f"Не удалось сохранить config.ini: {e}")
             QMessageBox.warning(self, "Настройки не сохранены", str(e))
             return
+
+        # Реестр трогаем только при изменении галочки: запись, сделанная
+        # установщиком, остаётся как есть.
+        if self._autostart.isChecked() != self._autostart_was:
+            try:
+                autostart.set_enabled(self._autostart.isChecked())
+            except OSError as e:
+                logger.warning(f"Не удалось изменить автозапуск: {e}")
+                QMessageBox.warning(
+                    self, "Автозапуск",
+                    f"Остальные настройки сохранены, но автозапуск изменить не удалось:\n{e}")
 
         self.settings_saved.emit(c)
         self.accept()

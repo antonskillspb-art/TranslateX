@@ -34,16 +34,24 @@ Tested on Windows x64 with Python 3.12. Download the sources with **Code → Dow
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-export.txt
+.\.venv\Scripts\python.exe scripts\export_onnx.py
 .\.venv\Scripts\python.exe main.py
 ```
 
-A capture frame appears on launch. The first time you press **Start** (**Старт**), EasyOCR may download its recognition models. This download needs internet access.
+The second and third commands are needed once: they download the EasyOCR recognition models and save them in ONNX format to `assets\models\onnx` (needs internet access, about 160 MB on disk). The `torch` and `easyocr` packages from `requirements-export.txt` are used only for this export. The app itself recognizes text with ONNX Runtime, and `torch` is not part of the finished build. The models are already included in the installer and the portable version.
+
+A capture frame appears on launch.
 
 ## How to translate a screen area
 
 1. Press **Ctrl+Alt+F8** and select the area with the mouse. You can also drag the existing frame by its top panel and resize it by an edge or a corner.
-2. Press **Start** (**Старт**) on the panel. The translation updates as the text in the frame changes. The **Pause** (**Пауза**) and **Stop** (**Стоп**) buttons control the current translation.
+2. Press **Start** (**Старт**) on the panel or **Ctrl+Alt+F9**. The translation updates as the text in the frame changes. The **Pause** (**Пауза**) and **Stop** (**Стоп**) buttons control the current translation.
 3. To bring back a closed frame, click the TranslateX icon in the Windows notification area. Its context menu lets you translate the whole screen, copy the last translation, or quit the app.
+
+**Ctrl+Alt+F10** copies the last translation. Shortcuts are changed in the settings on the **General** (**Общее**) tab: click a field and press the keys you want; Backspace disables the shortcut. The same tab turns on starting TranslateX when you sign in to Windows.
+
+The history button on the panel opens the list of translations. It is kept between launches and can be exported to `.txt` or `.csv`.
 
 ## Languages and translators
 
@@ -58,13 +66,15 @@ Click the gear on the panel. Choose the source and target languages on the **Lan
 | OPUS-MT | Translates on the CPU. Needs a separate model for the chosen language pair in CTranslate2 format. |
 | TranslateGemma | Translates locally with llama.cpp on the CPU or a compatible graphics card. Download the model and the engine in the **Local models** (**Локальные модели**) section. |
 
-Text recognition runs on your computer. To work offline, download the recognition models and the models of the chosen local translator in advance. Settings, the log and the translation cache are stored in `%APPDATA%\TranslateX`.
+Text recognition runs on your computer. To work offline, download the recognition models and the models of the chosen local translator in advance. Settings, the log and the translation cache are stored in `%APPDATA%\TranslateX`. The DeepL API key is stored in `config.ini` encrypted by Windows (DPAPI): only your user account on this computer can read it, so after moving `config.ini` to another computer the key has to be entered again.
 
-An OPUS-MT model can be prepared from an original Helsinki-NLP model. To do that, install the `transformers` package into the environment. For example, `.\.venv\Scripts\python.exe scripts\convert_opus_mt.py en ru --install` prepares a model for English-to-Russian translation and puts it into the app's standard models folder. [Conversion script](scripts/convert_opus_mt.py)
+Once a day the app checks the releases page on GitHub and, if a new version is out, shows "Доступна версия X" ("Version X is available") in the menu and tooltip of the notification-area icon. The new version is not downloaded. To turn the check off, add an `[updates]` section with the line `check = false` to `config.ini`.
+
+Ready-made OPUS-MT models for download from the app are not published yet: instead of a download, the settings show the preparation command. An OPUS-MT model can be prepared from an original Helsinki-NLP model. To do that, install the `transformers` package into the environment. For example, `.\.venv\Scripts\python.exe scripts\convert_opus_mt.py en ru --install` prepares a model for English-to-Russian translation and puts it into the app's standard models folder. [Conversion script](scripts/convert_opus_mt.py)
 
 ## Build and tests
 
-The following command builds the app from the environment created above. Run it in the project root.
+The following command builds the app from the environment created above. Run it in the project root. If the recognition models are not in `assets\models\onnx` yet, the script installs `requirements-export.txt` and exports them itself.
 
 ```powershell
 cmd /c "call .venv\Scripts\activate.bat && build.bat"

@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(scope="module")
 def reader():
     from core.ocr_backends.onnx_backend import OnnxReader
-    return OnnxReader(MODEL_DIR)
+    return OnnxReader(MODEL_DIR, languages=["ru", "en"])
 
 
 def _text_image(lines, width=1000, height=400, font_size=24):
@@ -31,7 +31,10 @@ def _text_image(lines, width=1000, height=400, font_size=24):
     try:
         font = ImageFont.truetype("arial.ttf", font_size)
     except Exception:
-        font = ImageFont.load_default()
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", font_size)
+        except Exception:
+            font = ImageFont.load_default()
     y = 30
     for line in lines:
         d.text((40, y), line, fill="#101010", font=font)
@@ -106,3 +109,35 @@ def test_works_via_ocr_job_thread(reader):
     blocks = results[0]
     assert len(blocks) >= 1
     assert "check" in " ".join(b.text.lower() for b in blocks)
+
+
+@pytest.mark.parametrize("languages, script", [
+    (["en"], "latin"),
+    (["de", "en"], "latin"),
+    (["ru", "en"], "cyrillic"),
+    (["uk", "ru", "en"], "cyrillic"),
+    (["ch_sim", "ru", "en"], "chinese_sim"),
+    (["ja", "en"], "japanese"),
+    (["ko", "en"], "korean"),
+    (["ar", "en"], "arabic"),
+])
+def test_exported_models_cover_app_languages(languages, script):
+    """Каждому языку из настроек соответствует экспортированная модель."""
+    from core.ocr_backends.onnx_backend import OnnxReader
+    r = OnnxReader(MODEL_DIR, languages=languages)
+    assert r.script == script
+    img = _text_image(["Hello world 2026"])
+    text = " ".join(t for _, t, _ in r.readtext(img)).lower()
+    assert "hello" in text
+
+
+def test_language_filter_blocks_foreign_alphabet():
+    """Как у easyocr: при языке en кириллическая модель не выдаёт кириллицу."""
+    from core.ocr_backends.onnx_backend import OnnxReader, _load_recognizers
+    import json
+    meta = json.loads((MODEL_DIR / "meta.json").read_text(encoding="utf-8"))
+    spec = _load_recognizers(meta)["cyrillic"]
+    r = OnnxReader(MODEL_DIR, languages=["ru", "en"])
+    blocked = {spec["characters"][i] for i in r._ignore_idx}
+    assert "ж" not in blocked and "w" not in blocked
+    assert "ї" in blocked  # украинская буква не разрешена при ru+en

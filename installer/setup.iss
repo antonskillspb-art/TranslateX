@@ -1,4 +1,4 @@
-; ============================================================
+﻿; ============================================================
 ; TranslateX — Inno Setup installer script
 ; Requires Inno Setup 6+ from https://jrsoftware.org/isinfo.php
 ;
@@ -69,7 +69,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ; Minimum Windows version: Windows 10
 MinVersion=10.0
 
-; TranslateX — 64-битное приложение (torch). Ставим в «настоящий» Program Files
+; TranslateX — 64-битное приложение. Ставим в «настоящий» Program Files
 ; и работаем с 64-битным представлением реестра.
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -96,7 +96,13 @@ Name: "russian";  MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
 Name: "desktopicon";  Description: "{cm:CreateDesktopIcon}";   GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "startupicon";  Description: "Start TranslateX with Windows";  GroupDescription: "Startup:"; Flags: unchecked
+Name: "startupicon";  Description: "{cm:StartupTask}";  GroupDescription: "{cm:StartupGroup}"; Flags: unchecked
+
+[CustomMessages]
+english.StartupTask=Start TranslateX with Windows
+english.StartupGroup=Startup:
+russian.StartupTask=Запускать TranslateX при входе в Windows
+russian.StartupGroup=Автозапуск:
 
 [Files]
 ; All PyInstaller output files
@@ -113,6 +119,8 @@ Name: "{autodesktop}\{#MyAppName}";   Filename: "{app}\{#MyAppExeName}";  IconFi
 [Registry]
 ; Auto-start with Windows (optional task)
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: startupicon
+; Автозапуск, включённый позже в Настройках приложения, тоже убираем при удалении.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#MyAppName}"; Flags: dontcreatekey uninsdeletevalue
 
 [Run]
 ; Launch after install (optional, skippable)

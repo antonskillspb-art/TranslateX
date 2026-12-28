@@ -201,7 +201,7 @@ def validate_and_fix(config: configparser.ConfigParser) -> List[str]:
     _check_float(config, "overlay", "min_confidence", 0.4, 0.0, 1.0, issues)
 
     # ── [ocr] ─────────────────────────────────────────────────
-    _check_str (config, "ocr", "backend", "easyocr",
+    _check_str (config, "ocr", "backend", "onnx",
                 issues, allowed={"easyocr", "onnx"}, label="OCR-бэкенд")
     _check_bool(config, "ocr", "gpu", False, issues)
     _check_bool(config, "ocr", "group_paragraphs", True, issues)
@@ -224,6 +224,8 @@ def validate_and_fix(config: configparser.ConfigParser) -> List[str]:
     if config.has_section("ui"):
         _check_str(config, "ui", "theme", "auto",
                    issues, allowed={"auto", "light", "dark"}, label="Тема оформления")
+        if config.has_option("ui", "onboarding_done"):
+            _check_bool(config, "ui", "onboarding_done", True, issues)
 
     return issues
 
